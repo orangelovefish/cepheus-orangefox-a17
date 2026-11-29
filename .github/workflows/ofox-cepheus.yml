@@ -65,10 +65,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo fallocate -l 6G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=6144 status=none
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          # GitHub 镜像已把 /swapfile 用作活动 swap：绝不能复用该路径（否则 Text file busy）
+          SWAPFILE=/swapfile-extra
+          CUR_MB=$(free -m | awk '/^Swap:/{print $2}')
+          echo "current_swap_mb=${CUR_MB:-0}"
+          if [ "${CUR_MB:-0}" -lt 8192 ]; then
+            sudo fallocate -l 6G "$SWAPFILE" || sudo dd if=/dev/zero of="$SWAPFILE" bs=1M count=6144 status=none
+            sudo chmod 600 "$SWAPFILE"
+            sudo mkswap "$SWAPFILE"
+            sudo swapon "$SWAPFILE"
+          fi
           swapon --show; free -h
 
       - name: Install build dependencies
