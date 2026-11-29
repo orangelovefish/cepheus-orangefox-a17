@@ -1,0 +1,224 @@
+name: ofox-cepheus
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "validate = sync+tree+lunch only; build = full recoveryimage"
+        type: choice
+        options: ["validate", "build"]
+        default: "validate"
+      fox_branch:
+        description: "OrangeFox sync branch (12.1 = Plan A)"
+        type: choice
+        options: ["12.1", "14.1", "16.0"]
+        default: "12.1"
+      device_tree_branch:
+        description: "cepheus device tree branch (JoK3rLeE/twrp_cepheus)"
+        type: string
+        default: "ofox_12.1-legacy"
+      patch_cust:
+        description: "1 = add cust to BOARD_SUPER_PARTITION_BLOCK_DEVICES (ROM uses system+vendor+cust)"
+        type: choice
+        options: ["0", "1"]
+        default: "0"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ofox-cepheus-${{ inputs.mode }}-${{ inputs.fox_branch }}
+  cancel-in-progress: false
+
+env:
+  DEVICE_TREE_URL: https://github.com/JoK3rLeE/twrp_cepheus
+  ANDROID_SRC: ${{ github.workspace }}/fox
+  LC_ALL: C
+  JAVA_HOME: /usr/lib/jvm/java-11-openjdk-amd64
+  FOX_BUILD_DEVICE: cepheus
+  ALLOW_MISSING_DEPENDENCIES: "true"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "== before =="; df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL \
+                      /usr/local/share/boost /usr/share/swift /usr/local/lib/node_modules \
+                      /opt/az /opt/google /usr/local/.ghcup /opt/microsoft 2>/dev/null || true
+          sudo apt-get -qq clean || true
+          sudo docker image prune -a -f || true
+          echo "== after =="; df -h /
+          AVAIL=$(df --output=avail -k / | tail -1)
+          echo "free_kb=$AVAIL"
+          if [ "$AVAIL" -lt 35000000 ]; then echo "::error::less than 35G free after cleanup"; exit 1; fi
+
+      - name: Expand swap
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo fallocate -l 6G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=6144 status=none
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          swapon --show; free -h
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
+            git gnupg gperf imagemagick libelf-dev liblz4-tool libsdl1.2-dev libssl-dev libxml2 libxml2-utils \
+            lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3 python-is-python3 \
+            openjdk-11-jdk unzip jq patch
+          mkdir -p "$HOME/bin"
+          curl -s --connect-timeout 15 --max-time 60 https://storage.googleapis.com/git-repo-downloads/repo > "$HOME/bin/repo"
+          chmod a+x "$HOME/bin/repo"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          "$HOME/bin/repo" --version
+          java -version || true
+
+      - name: Sync OrangeFox sources (official route)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config --global user.name "dsh-ci"
+          git config --global user.email "dsh-ci@users.noreply.github.com"
+          git config --global trailer.changeid.key "Change-Id"
+          export PATH="$HOME/bin:$PATH"
+          git clone --depth=1 https://gitlab.com/OrangeFox/sync.git "$HOME/ofox-sync"
+          cd "$HOME/ofox-sync"
+          set -o pipefail
+          ./orangefox_sync.sh --branch "${{ inputs.fox_branch }}" --path "$ANDROID_SRC" 2>&1 | tee "$GITHUB_WORKSPACE/sync.log"
+          echo "== disk after sync =="; df -h /
+
+      - name: Clone cepheus device tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          DT="$ANDROID_SRC/device/xiaomi/cepheus"
+          mkdir -p "$ANDROID_SRC/device/xiaomi"
+          git clone --depth=1 -b "${{ inputs.device_tree_branch }}" "$DEVICE_TREE_URL" "$DT"
+          cd "$DT"
+          echo "HEAD=$(git rev-parse HEAD) branch=$(git rev-parse --abbrev-ref HEAD)"
+          test -f prebuilt/Image.gz-dtb
+          test -f prebuilt/dtbo.img
+          test -f recovery/root/system/etc/recovery.fstab
+          ls -l prebuilt/Image.gz-dtb prebuilt/dtbo.img
+
+      - name: Patch cust into super block devices (optional)
+        if: inputs.patch_cust == '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BC="$ANDROID_SRC/device/xiaomi/cepheus/BoardConfig.mk"
+          grep -n 'BOARD_SUPER_PARTITION_BLOCK_DEVICES' "$BC" || true
+          sed -i 's/^BOARD_SUPER_PARTITION_BLOCK_DEVICES := system vendor$/BOARD_SUPER_PARTITION_BLOCK_DEVICES := system vendor cust\nBOARD_SUPER_PARTITION_CUST_DEVICE_SIZE := 1073741824/' "$BC"
+          grep -n -A1 'BOARD_SUPER_PARTITION_BLOCK_DEVICES' "$BC"
+
+      - name: Validate environment (lunch + build vars)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$ANDROID_SRC"
+          export FOX_BUILD_DEVICE=cepheus
+          source build/envsetup.sh
+          lunch twrp_cepheus-eng
+          TARGET_PRODUCT_V=$(get_build_var TARGET_PRODUCT)
+          TARGET_DEVICE_V=$(get_build_var TARGET_DEVICE)
+          REC_SIZE=$(get_build_var BOARD_RECOVERYIMAGE_PARTITION_SIZE)
+          SUPER_SIZE=$(get_build_var BOARD_SUPER_PARTITION_SIZE)
+          FSTAB=$(get_build_var TARGET_RECOVERY_FSTAB)
+          {
+            echo "TARGET_PRODUCT=$TARGET_PRODUCT_V"
+            echo "TARGET_DEVICE=$TARGET_DEVICE_V"
+            echo "BOARD_RECOVERYIMAGE_PARTITION_SIZE=$REC_SIZE"
+            echo "BOARD_SUPER_PARTITION_SIZE=$SUPER_SIZE"
+            echo "TARGET_RECOVERY_FSTAB=$FSTAB"
+            echo "FOX_VARIANT=${FOX_VARIANT:-<unset>}"
+            echo "FOX_BUILD_DEVICE=${FOX_BUILD_DEVICE:-<unset>}"
+            echo "FOX_VANILLA_BUILD=${FOX_VANILLA_BUILD:-<unset>}"
+          } | tee "$GITHUB_STEP_SUMMARY"
+          echo "$TARGET_DEVICE_V" | grep -qx cepheus || { echo "::error::TARGET_DEVICE mismatch"; exit 1; }
+          echo "$REC_SIZE" | grep -qx 67108864 || { echo "::error::recovery partition size is not 67108864"; exit 1; }
+          echo "$FSTAB" | grep -q recovery.fstab || { echo "::error::fstab not resolved"; exit 1; }
+          grep -q 'wrappedkey_v0' "$ANDROID_SRC/device/xiaomi/cepheus/recovery/root/system/etc/recovery.fstab" \
+            || { echo "::error::fstab missing wrappedkey_v0"; exit 1; }
+          grep -q 'logical' "$ANDROID_SRC/device/xiaomi/cepheus/recovery/root/system/etc/recovery.fstab" \
+            || { echo "::error::fstab not retrofit-logical"; exit 1; }
+          [ -n "${FOX_VARIANT:-}" ] || { echo "::error::FOX_VARIANT unset (vendorsetup not sourced)"; exit 1; }
+          echo "VALIDATE OK"
+
+      - name: Build recoveryimage
+        if: inputs.mode == 'build'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$ANDROID_SRC"
+          export FOX_BUILD_DEVICE=cepheus
+          source build/envsetup.sh
+          lunch twrp_cepheus-eng
+          echo "== disk before build =="; df -h /
+          set -o pipefail
+          mka adbd recoveryimage -j"$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          echo "== disk after build =="; df -h /
+
+      - name: Assert artifacts
+        if: inputs.mode == 'build'
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$ANDROID_SRC/out/target/product/cepheus"
+          IMG="$OUT/recovery.img"
+          test -f "$IMG" || { echo "::error::recovery.img missing"; ls -l "$OUT" || true; exit 1; }
+          MAGIC=$(head -c 8 "$IMG")
+          echo "magic=[$MAGIC]"
+          [ "$MAGIC" = "ANDROID!" ] || { echo "::error::bad boot image magic"; exit 1; }
+          SIZE=$(stat -c %s "$IMG")
+          echo "recovery.img size=$SIZE (limit 67108864)"
+          [ "$SIZE" -le 67108864 ] || { echo "::error::recovery.img exceeds 64 MiB"; exit 1; }
+          ZIP=$(find "$ANDROID_SRC" -maxdepth 6 -name 'OrangeFox-*.zip' -newermt '-6 hours' | head -1 || true)
+          [ -n "$ZIP" ] || { echo "::error::OrangeFox-*.zip not produced"; exit 1; }
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          cp "$IMG" "$GITHUB_WORKSPACE/artifacts/recovery-cepheus.img"
+          cp "$ZIP" "$GITHUB_WORKSPACE/artifacts/"
+          cd "$GITHUB_WORKSPACE/artifacts"
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ inputs.mode }}
+          path: |
+            sync.log
+            build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Publish release
+        if: inputs.mode == 'build' && success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ofox-${{ inputs.fox_branch }}-${{ github.run_number }}
+          name: OrangeFox cepheus (fox_${{ inputs.fox_branch }}) #${{ github.run_number }}
+          body: |
+            OrangeFox Recovery for Xiaomi Mi 9 (cepheus)
+            - base: OrangeFox fox_${{ inputs.fox_branch }}
+            - device tree: ${{ inputs.device_tree_branch }}
+            - patch_cust: ${{ inputs.patch_cust }}
+            - run: ${{ github.run_id }}
+          files: |
+            artifacts/recovery-cepheus.img
+            artifacts/OrangeFox-*.zip
+            artifacts/SHA256SUMS.txt
