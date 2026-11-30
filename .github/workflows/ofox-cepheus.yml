@@ -127,9 +127,41 @@ jobs:
         run: |
           set -euo pipefail
           BC="$ANDROID_SRC/device/xiaomi/cepheus/BoardConfig.mk"
-          grep -n 'BOARD_SUPER_PARTITION_BLOCK_DEVICES' "$BC" || true
+          echo "== before =="
+          grep -n 'BOARD_SUPER_PARTITION' "$BC" || true
+
+          # HARD PRECONDITION: the exact line the sed below targets must exist,
+          # otherwise sed silently does nothing and the patch is a no-op.
+          grep -qx 'BOARD_SUPER_PARTITION_BLOCK_DEVICES := system vendor' "$BC" \
+            || { echo "::error::precondition failed: '$BC' has no exact line 'BOARD_SUPER_PARTITION_BLOCK_DEVICES := system vendor' -- refusing to continue with a no-op patch"; exit 1; }
+          # The two device sizes must already be present; we only add cust, never rewrite them.
+          grep -q '^BOARD_SUPER_PARTITION_SYSTEM_DEVICE_SIZE :=' "$BC" \
+            || { echo "::error::precondition failed: BOARD_SUPER_PARTITION_SYSTEM_DEVICE_SIZE missing"; exit 1; }
+          grep -q '^BOARD_SUPER_PARTITION_VENDOR_DEVICE_SIZE :=' "$BC" \
+            || { echo "::error::precondition failed: BOARD_SUPER_PARTITION_VENDOR_DEVICE_SIZE missing"; exit 1; }
+
           sed -i 's/^BOARD_SUPER_PARTITION_BLOCK_DEVICES := system vendor$/BOARD_SUPER_PARTITION_BLOCK_DEVICES := system vendor cust\nBOARD_SUPER_PARTITION_CUST_DEVICE_SIZE := 1073741824/' "$BC"
-          grep -n -A1 'BOARD_SUPER_PARTITION_BLOCK_DEVICES' "$BC"
+
+          # HARD POSTCONDITION: verify both writes actually landed.
+          grep -qx 'BOARD_SUPER_PARTITION_BLOCK_DEVICES := system vendor cust' "$BC" \
+            || { echo "::error::postcondition failed: BLOCK_DEVICES was not extended with cust"; exit 1; }
+          grep -qx 'BOARD_SUPER_PARTITION_CUST_DEVICE_SIZE := 1073741824' "$BC" \
+            || { echo "::error::postcondition failed: CUST_DEVICE_SIZE was not written"; exit 1; }
+
+          echo "== after =="
+          grep -n 'BOARD_SUPER_PARTITION' "$BC"
+
+          # Arithmetic check: sum(block devices) must equal BOARD_SUPER_PARTITION_SIZE
+          # (AOSP check_partition_sizes.py _CheckSuperPartitionSize enforces CheckEq).
+          SYS=$(grep -m1 '^BOARD_SUPER_PARTITION_SYSTEM_DEVICE_SIZE :=' "$BC" | awk '{print $NF}')
+          VEN=$(grep -m1 '^BOARD_SUPER_PARTITION_VENDOR_DEVICE_SIZE :=' "$BC" | awk '{print $NF}')
+          CUS=$(grep -m1 '^BOARD_SUPER_PARTITION_CUST_DEVICE_SIZE :=' "$BC" | awk '{print $NF}')
+          SUP=$(grep -m1 '^BOARD_SUPER_PARTITION_SIZE :=' "$BC" | awk '{print $NF}')
+          SUM=$(( SYS + VEN + CUS ))
+          echo "super_check: system=$SYS vendor=$VEN cust=$CUS sum=$SUM BOARD_SUPER_PARTITION_SIZE=$SUP"
+          [ "$SUM" -eq "$SUP" ] \
+            || { echo "::error::super size mismatch: sum(block devices)=$SUM != BOARD_SUPER_PARTITION_SIZE=$SUP"; exit 1; }
+          echo "PATCH_CUST OK"
 
       - name: Validate environment (lunch + build vars)
         shell: bash
@@ -137,7 +169,20 @@ jobs:
           set -eo pipefail
           cd "$ANDROID_SRC"
           export FOX_BUILD_DEVICE=cepheus
+          # OrangeFox's patch-manifest-fox_12.1.diff appends orangefox_envsetup() to the END of
+          # make/envsetup.sh, whose last statement is:
+          #   [ -s $FOX_MANIFEST_ROOT/frameworks/base/services/core/xsd/vts/Android.mk ] && echo ...
+          # AOSP 12.1 has no services/core/xsd, so that test is false -> the function returns 1
+          # -> the sourced file returns 1 -> errexit kills the step before lunch is ever reached.
+          # Allow only that specific return code, then prove envsetup really loaded.
+          set +e
           source build/envsetup.sh
+          ENV_RC=$?
+          set -e
+          if [ "$ENV_RC" -ne 0 ]; then
+            echo "::warning::envsetup returned $ENV_RC (expected from OrangeFox patch-manifest-fox_12.1.diff missing xsd check)"
+          fi
+          type lunch >/dev/null 2>&1 || { echo "::error::envsetup failed: lunch not defined"; exit 1; }
           lunch twrp_cepheus-eng
           [ -n "${TARGET_PRODUCT:-}" ] || { echo "::error::lunch failed (TARGET_PRODUCT empty)"; exit 1; }
           TARGET_PRODUCT_V=$(get_build_var TARGET_PRODUCT)
@@ -172,8 +217,17 @@ jobs:
           set -eo pipefail
           cd "$ANDROID_SRC"
           export FOX_BUILD_DEVICE=cepheus
+          # Same OrangeFox envsetup tail issue as the Validate step — see the comment there.
+          set +e
           source build/envsetup.sh
+          ENV_RC=$?
+          set -e
+          if [ "$ENV_RC" -ne 0 ]; then
+            echo "::warning::envsetup returned $ENV_RC (expected from OrangeFox patch-manifest-fox_12.1.diff missing xsd check)"
+          fi
+          type lunch >/dev/null 2>&1 || { echo "::error::envsetup failed: lunch not defined"; exit 1; }
           lunch twrp_cepheus-eng
+          [ -n "${TARGET_PRODUCT:-}" ] || { echo "::error::lunch failed (TARGET_PRODUCT empty)"; exit 1; }
           echo "== disk before build =="; df -h /
           set -o pipefail
           mka adbd recoveryimage -j"$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
