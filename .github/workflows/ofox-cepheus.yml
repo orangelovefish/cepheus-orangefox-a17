@@ -121,6 +121,52 @@ jobs:
           test -f recovery/root/system/etc/recovery.fstab
           ls -l prebuilt/Image.gz-dtb prebuilt/dtbo.img
 
+      - name: Neutralise FOX_ENABLE_KERNELSU_NEXT_SUPPORT (non-VAB device)
+        shell: bash
+        run: |
+          set -euo pipefail
+          VS="$ANDROID_SRC/device/xiaomi/cepheus/vendorsetup.sh"
+          test -f "$VS" || { echo "::error::vendorsetup.sh not found at $VS"; exit 1; }
+
+          # cepheus is NOT Virtual_AB and has no GKI 5.x/6.x kernel, but the upstream device tree
+          # exports FOX_ENABLE_KERNELSU_NEXT_SUPPORT=1. bootable/recovery/orangefox.mk:824-829 then
+          # hard-fails kati with:
+          #   error: FOX_ENABLE_KERNELSU_NEXT_SUPPORT is only valid for Virtual_AB devices with a GKI 5.x or 6.x kernel.
+          # The user flashes SukiSU externally, so the in-recovery KSU-Next payload is not wanted here.
+          # Comment the export out (kept as evidence) rather than deleting it.
+
+          echo "== before =="
+          grep -n 'KERNELSU\|SUKISU' "$VS" || true
+
+          # PRECONDITION: exactly one active export of the offending variable.
+          HITS=$(grep -cE '^[[:space:]]*export[[:space:]]+FOX_ENABLE_KERNELSU_NEXT_SUPPORT=1[[:space:]]*$' "$VS" || true)
+          echo "kernel su next export count = $HITS"
+          [ "$HITS" = "1" ] || { echo "::error::precondition failed: expected exactly 1 active 'export FOX_ENABLE_KERNELSU_NEXT_SUPPORT=1' line in $VS, found $HITS"; exit 1; }
+
+          # The sibling KSU/SukiSU switches hit the same orangefox.mk guard; make sure they are off.
+          for v in FOX_ENABLE_KERNELSU_SUPPORT FOX_ENABLE_SUKISU_SUPPORT; do
+            if grep -qE "^[[:space:]]*export[[:space:]]+${v}=1[[:space:]]*\$" "$VS"; then
+              echo "::error::precondition failed: $v=1 is also exported and would trip the same non-VAB guard"; exit 1
+            fi
+          done
+
+          sed -i -E 's|^[[:space:]]*export[[:space:]]+FOX_ENABLE_KERNELSU_NEXT_SUPPORT=1[[:space:]]*$|# [ci] disabled: OrangeFox requires Virtual_AB + GKI 5.x/6.x; cepheus is non-VAB, SukiSU is flashed externally|' "$VS"
+
+          # POSTCONDITION: no active export left, and the comment marker landed exactly once.
+          if grep -qE '^[[:space:]]*export[[:space:]]+FOX_ENABLE_KERNELSU_NEXT_SUPPORT=1[[:space:]]*$' "$VS"; then
+            echo "::error::postcondition failed: FOX_ENABLE_KERNELSU_NEXT_SUPPORT is still actively exported"; exit 1
+          fi
+          grep -qx '# \[ci\] disabled: OrangeFox requires Virtual_AB + GKI 5.x/6.x; cepheus is non-VAB, SukiSU is flashed externally' "$VS" \
+            || { echo "::error::postcondition failed: replacement comment line not written"; exit 1; }
+
+          echo "== after =="
+          grep -n 'KERNELSU\|SUKISU\|\[ci\] disabled' "$VS" || true
+
+          # Prove the variable is genuinely gone from a sourced shell.
+          ( set +u; . "$VS" cepheus >/dev/null 2>&1 || true; echo "FOX_ENABLE_KERNELSU_NEXT_SUPPORT='${FOX_ENABLE_KERNELSU_NEXT_SUPPORT:-<unset>}'" )
+          [ -z "${FOX_ENABLE_KERNELSU_NEXT_SUPPORT:-}" ] || { echo "::error::postcondition failed: variable still set to '$FOX_ENABLE_KERNELSU_NEXT_SUPPORT' after sourcing"; exit 1; }
+          echo "KSU_NEXT_NEUTRALISED OK"
+
       - name: Patch cust into super block devices (optional)
         if: inputs.patch_cust == '1'
         shell: bash
