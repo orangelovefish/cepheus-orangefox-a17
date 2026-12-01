@@ -129,6 +129,29 @@ jobs:
           done
           echo "SYNC OK"
 
+      - name: Reclaim disk (drop .repo before building)
+        shell: bash
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          cd "$ANDROID_SRC"
+          # The A16 checkout is ~89 GB; .repo is pure overhead once the working
+          # trees exist, and out/ alone needs >= 35 GiB. Drop it here so a later
+          # build cannot die on ENOSPC half way through.
+          echo "== disk before rm .repo =="
+          df -h /
+          rm -rf .repo
+          echo "== disk after rm .repo =="
+          df -h /
+          AVAIL_KB=$(df -P / | awk 'NR==2{print $4}')
+          NEED_KB=$((40 * 1024 * 1024))
+          echo "avail_kb=$AVAIL_KB need_kb=$NEED_KB"
+          if [ "$AVAIL_KB" -lt "$NEED_KB" ]; then
+            echo "::error::only $((AVAIL_KB / 1024 / 1024)) GiB free after dropping .repo, need >= 40 GiB for out/"
+            exit 1
+          fi
+          echo "DISK OK"
+
       - name: Install cepheus device tree
         shell: bash
         run: |
@@ -152,9 +175,26 @@ jobs:
           # gzip magic on the kernel: a truncated file or an HTML error page bricks it
           M=$(head -c 2 prebuilt/Image.gz-dtb | od -An -tx1 | tr -d ' \n')
           [ "$M" = "1f8b" ] || { echo "::error::Image.gz-dtb not gzip (magic=$M)"; exit 1; }
-          # fdt magic on the dtbo payload
+          # dtbo magic: a DTBO image is a CONTAINER (magic d7b7ab1e) whose
+          # table entries point at bare FDT blobs (d00dfeed). The 12.1 tree
+          # carried a container, so accept both shapes - but reject anything
+          # else, and reject a container whose declared size disagrees with
+          # the real file size (that is what a truncated download looks like).
           D=$(head -c 4 prebuilt/dtbo.img | od -An -tx1 | tr -d ' \n')
-          [ "$D" = "d00dfeed" ] || { echo "::error::dtbo.img has no fdt magic (got $D)"; exit 1; }
+          case "$D" in
+            d00dfeed)
+              echo "dtbo.img: bare FDT" ;;
+            d7b7ab1e)
+              SZ=$(stat -c %s prebuilt/dtbo.img)
+              DECL=$(od -An -tx1 -j 4 -N 4 prebuilt/dtbo.img | tr -d ' \n')
+              echo "dtbo.img: DTBO container declared=$((0x$DECL)) actual=$SZ"
+              [ "$((0x$DECL))" = "$SZ" ] || {
+                echo "::error::dtbo.img declared size $((0x$DECL)) != actual $SZ (truncated?)"
+                exit 1; } ;;
+            *)
+              echo "::error::dtbo.img is neither FDT nor DTBO container (magic=$D)"
+              exit 1 ;;
+          esac
           echo "DEVICE TREE OK"
 
       - name: Guard against obsolete OrangeFox variables
