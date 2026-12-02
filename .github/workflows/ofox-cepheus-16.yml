@@ -197,6 +197,16 @@ jobs:
               echo "::error::dtbo.img is neither FDT nor DTBO container (magic=$D)"
               exit 1 ;;
           esac
+          # fstab content assertions (ported from the 12.1 workflow, which had
+          # them; the first 16.0 draft only checked the file existed). Without
+          # wrappedkey_v0 /data decryption silently fails on this device, and
+          # without logical the retrofit dynamic partitions are not mounted -
+          # both are invisible until someone boots it.
+          for pat in logical wrappedkey_v0; do
+            grep -q "$pat" recovery/root/system/etc/recovery.fstab \
+              || { echo "::error::recovery.fstab is missing '$pat'"; exit 1; }
+            echo "fstab: contains $pat"
+          done
           echo "DEVICE TREE OK"
 
       - name: Guard against obsolete OrangeFox variables
@@ -362,6 +372,51 @@ jobs:
           IMG=$(find out/target/product/cepheus -maxdepth 1 -name 'recovery*.img' -printf '%f %s\n' | sort)
           echo "== images =="; echo "$IMG"
           echo "$IMG" | grep -q . || { echo "::error::no recovery image produced"; exit 1; }
+          # Assert the artifact is a real Android boot image, not a 0-byte file
+          # or an error page. The 12.1 workflow did this; the 16.0 draft did not.
+          REC="out/target/product/cepheus/recovery.img"
+          test -f "$REC" || { echo "::error::$REC missing"; exit 1; }
+          MAGIC=$(head -c 8 "$REC")
+          echo "magic=[$MAGIC]"
+          [ "$MAGIC" = "ANDROID!" ] || { echo "::error::bad boot image magic (got [$MAGIC])"; exit 1; }
+          SZ=$(stat -c %s "$REC")
+          LIMIT=$((67108864))
+          echo "recovery.img=$SZ limit=$LIMIT"
+          [ "$SZ" -le "$LIMIT" ] || { echo "::error::recovery.img $SZ exceeds 64 MiB partition"; exit 1; }
+          echo "IMAGE ASSERT OK"
+
+      - name: Build telemetry (disk / out size)
+        if: ${{ always() && inputs.mode == 'build' }}
+        shell: bash
+        run: |
+          # Runs even when mka blew up or hit the wall clock, so the peak disk
+          # numbers survive into the log. This is a measurement run; the numbers
+          # here are the deliverable.
+          set +e
+          {
+            echo "### build telemetry"
+            echo
+            echo "df -h /"
+            echo '```'
+            df -h /
+            echo '```'
+            echo
+            echo "du -sh out/ (top level)"
+            echo '```'
+            du -sh "$ANDROID_SRC/out" 2>/dev/null || echo "(out/ missing)"
+            echo '```'
+            echo
+            echo "out/ breakdown (top 15, MiB)"
+            echo '```'
+            du -sm "$ANDROID_SRC"/out/* 2>/dev/null | sort -rn | head -15 || echo "(none)"
+            echo '```'
+            echo
+            echo "product dir"
+            echo '```'
+            ls -l "$ANDROID_SRC/out/target/product/cepheus" 2>/dev/null || echo "(missing)"
+            echo '```'
+          } | tee "$GITHUB_WORKSPACE/telemetry.txt" >> "$GITHUB_STEP_SUMMARY"
+          echo "TELEMETRY DONE"
 
       - name: Collect artifacts
         if: ${{ always() && inputs.mode == 'build' }}
@@ -382,6 +437,9 @@ jobs:
             cp "$PROD/recovery.img" "$GITHUB_WORKSPACE/out/recovery-cepheus.img"
           fi
           find "$PROD" -maxdepth 1 -name '*.img' -exec cp {} "$GITHUB_WORKSPACE/out/" \; 2>/dev/null || true
+          # OrangeFox's own installer zip, if orangefox.mk produced one.
+          find "$ANDROID_SRC" -maxdepth 6 -name 'OrangeFox-*.zip' -newermt '-6 hours' \
+            -exec cp {} "$GITHUB_WORKSPACE/out/" \; 2>/dev/null || true
           cd "$GITHUB_WORKSPACE/out"
           ( cd . && sha256sum *.img > SHA256SUMS.txt ) || true
           cat SHA256SUMS.txt || true
@@ -394,9 +452,44 @@ jobs:
           name: cepheus-fox16-images
           path: |
             out/*.img
+            out/OrangeFox-*.zip
             out/SHA256SUMS.txt
           if-no-files-found: warn
           retention-days: 14
+
+      - name: Publish release
+        # success() matters: this is a measurement run expected to be cut off by
+        # the disk or the clock. Without it, a failed build would still create an
+        # empty ofox-16.0-<n> tag, which is exactly the kind of junk that makes a
+        # "which release is real" question unanswerable later.
+        if: ${{ inputs.mode == 'build' && success() }}
+        uses: softprops/action-gh-release@v2
+        with:
+          # ofox-16.0-<run_number> never collides with the frozen ofox-12.1-6.
+          tag_name: ofox-16.0-${{ github.run_number }}
+          name: OrangeFox cepheus fox_16.0 #${{ github.run_number }}
+          # Measurement run: never present this as usable.
+          prerelease: true
+          fail_on_unmatched_files: false
+          body: |
+            OrangeFox Recovery for Xiaomi Mi 9 (cepheus), Android 16 / `fox_16.0`.
+
+            **Measurement build** - first attempt at this branch. Expect it to be
+            cut off by the disk or the 320-minute budget; check the `build
+            telemetry` log before flashing anything.
+
+            - base: OrangeFox `fox_16.0` (AOSP `android-16.0.0_r1`)
+            - device tree: `device-tree-16/` @ `${{ github.sha }}`
+            - `BOARD_BOOT_HEADER_VERSION`: 1 (non-A/B, no vendor_boot)
+            - `BOARD_RECOVERYIMAGE_PARTITION_SIZE`: 67108864
+            - patch_cust: frozen in BoardConfig (`system vendor cust`)
+            - workflow run: ${{ github.run_id }}
+          files: |
+            out/recovery-cepheus.img
+            out/OrangeFox-*.zip
+            out/SHA256SUMS.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload logs
         if: ${{ always() }}
@@ -409,5 +502,6 @@ jobs:
             lunch.log
             vars.txt
             build.log
+            telemetry.txt
           if-no-files-found: warn
           retention-days: 14
