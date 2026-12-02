@@ -43,7 +43,9 @@ env:
 jobs:
   validate-or-build:
     runs-on: ubuntu-22.04
-    timeout-minutes: 360
+    # 350, not 360: leave margin under GitHub's hard 360-minute ceiling so the
+    # job's own cleanup/artifact steps still get to run instead of being killed.
+    timeout-minutes: 350
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -237,33 +239,40 @@ jobs:
       - name: Lunch and resolve build variables
         shell: bash
         run: |
-          set -uo pipefail
+          # No `set -u` here: build/envsetup.sh:21 dereferences $TOP before it is
+          # ever set, and nounset turns that into "TOP: unbound variable" which
+          # aborts the source half way through - lunch is then never defined
+          # (rc=127: command not found). errexit is equally hostile because the
+          # file ends with a bare test. Handle both by hand instead.
+          set -o pipefail
           cd "$ANDROID_SRC"
           TARGET=twrp_cepheus-bp2a-eng
-          # envsetup.sh ends with a non-zero status in several places (it is
-          # written for interactive bash), and errexit would kill the step for a
-          # harmless reason. See run 46379625481, where this cost a whole run.
           set +e
           source build/envsetup.sh > "$GITHUB_WORKSPACE/envsetup.log" 2>&1
           ENV_RC=$?
           set -e
           echo "envsetup_rc=$ENV_RC (informational)"
           tail -20 "$GITHUB_WORKSPACE/envsetup.log" || true
+          # The source must have defined lunch; if not, show the log and stop.
+          type lunch >/dev/null 2>&1 || {
+            echo "::error::envsetup.sh did not define lunch (rc=$ENV_RC)"
+            cat "$GITHUB_WORKSPACE/envsetup.log" || true
+            exit 1; }
           # envsetup's source_vendorsetup() calls vendorsetup.sh with NO arguments,
           # so the "$1" = cepheus test inside ours is false and nothing is exported.
           # 12.1 got away with it because its build step exported FOX_VARIANT=Legacy
           # itself; on 16.0 orangefox.mk reads the variable at parse time, so the
           # exports have to be in place before lunch. Source it explicitly.
-          set +u
           . "$ANDROID_SRC/$DEVICE_PATH/vendorsetup.sh" cepheus
-          set -u
           for v in FOX_VARIANT FOX_BUILD_TYPE FOX_MAINTAINER_PATCH_VERSION; do
             eval "val=\${$v:-<unset>}"
             echo "$v=$val"
             [ "$val" != "<unset>" ] || { echo "::error::$v unset - vendorsetup.sh did not run"; exit 1; }
           done
           echo "== available lunch targets matching cepheus =="
-          ( lunch 2>/dev/null | grep -i cepheus ) || true
+          # `lunch` with no args just prints usage and returns 1; under errexit
+          # the trailing `|| true` is what keeps that from killing the step.
+          ( lunch 2>&1 | grep -i cepheus ) || true
           set +e
           lunch "$TARGET" > "$GITHUB_WORKSPACE/lunch.log" 2>&1
           LUNCH_RC=$?
@@ -271,6 +280,13 @@ jobs:
           echo "lunch_rc=$LUNCH_RC"
           tail -30 "$GITHUB_WORKSPACE/lunch.log" || true
           [ "$LUNCH_RC" -eq 0 ] || { echo "::error::lunch $TARGET failed"; exit 1; }
+          # Assert lunch actually selected our product, not a silent fallback.
+          # lunch sets TARGET_PRODUCT to PRODUCT_NAME (twrp_cepheus), NOT to the
+          # "twrp_cepheus-bp2a-eng" combo string - comparing against the combo
+          # would fail even on a healthy run.
+          [ "${TARGET_PRODUCT:-}" = "twrp_cepheus" ] \
+            || { echo "::error::TARGET_PRODUCT='${TARGET_PRODUCT:-<unset>}' != 'twrp_cepheus'"; exit 1; }
+          echo "TARGET_PRODUCT=$TARGET_PRODUCT TARGET_RELEASE=${TARGET_RELEASE:-<unset>} TARGET_BUILD_VARIANT=${TARGET_BUILD_VARIANT:-<unset>}"
           # get_build_var forces a full product config parse. If any device-tree
           # $(error) fires, this is where it surfaces, without paying for a build.
           set +e
@@ -313,15 +329,25 @@ jobs:
       - name: Build recoveryimage
         if: ${{ inputs.mode == 'build' }}
         shell: bash
-        timeout-minutes: 240
+        # 320 fits the 350-minute job budget after ~21 min of sync/setup.
+        # An A16 full `mka recoveryimage` on a 4-core runner will not fit in the
+        # old 240; this is still a measurement run, expect it to be tight.
+        timeout-minutes: 320
         run: |
-          set -uo pipefail
+          # Same nounset hazard as the lunch step: envsetup.sh:21 reads $TOP.
+          set -o pipefail
           cd "$ANDROID_SRC"
           set +e
-          source build/envsetup.sh > /dev/null 2>&1
-          set +u
+          source build/envsetup.sh > "$GITHUB_WORKSPACE/envsetup.log" 2>&1
+          ENV_RC=$?
+          set -e
+          echo "envsetup_rc=$ENV_RC (informational)"
+          type lunch >/dev/null 2>&1 || {
+            echo "::error::envsetup.sh did not define lunch (rc=$ENV_RC)"
+            cat "$GITHUB_WORKSPACE/envsetup.log" || true
+            exit 1; }
+          set +e
           . "$ANDROID_SRC/$DEVICE_PATH/vendorsetup.sh" cepheus
-          set -u
           lunch twrp_cepheus-bp2a-eng > "$GITHUB_WORKSPACE/lunch.log" 2>&1
           LUNCH_RC=$?
           set -e
