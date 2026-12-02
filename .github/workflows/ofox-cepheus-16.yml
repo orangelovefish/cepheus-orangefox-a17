@@ -69,18 +69,70 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # /swapfile already exists and is active on the GitHub image: never reuse it
-          SWAPFILE=/swapfile-extra
+          # /swapfile already exists and is active on the GitHub image: never reuse it.
+          # The runner has 15.6 GB RAM and AOSP wants >= 16 GB, so swap is load-bearing.
+          # But out/ needs >= 40 GiB on /, and the Reclaim step asserts it. So: put
+          # swap on /mnt when /mnt is a separate filesystem, otherwise grow / only a
+          # little. Never let swap eat into the 40 GiB build budget.
           CUR_MB=$(free -m | awk '/^Swap:/{print $2}')
           echo "current_swap_mb=${CUR_MB:-0}"
-          if [ "${CUR_MB:-0}" -lt 8192 ]; then
-            sudo fallocate -l 8G "$SWAPFILE" \
-              || sudo dd if=/dev/zero of="$SWAPFILE" bs=1M count=8192 status=none
+          TARGET_MB=16384          # 16 GiB total is the goal
+          ROOT_TARGET_MB=12288     # fallback: only 12 GiB if it has to live on /
+
+          MNT_DEV=$(df -P /mnt 2>/dev/null | awk 'NR==2{print $1}')
+          ROOT_DEV=$(df -P / | awk 'NR==2{print $1}')
+          MNT_AVAIL_KB=$(df -P /mnt 2>/dev/null | awk 'NR==2{print $4}' || echo 0)
+          echo "root_dev=$ROOT_DEV mnt_dev=${MNT_DEV:-none} mnt_avail_kb=${MNT_AVAIL_KB:-0}"
+
+          use_mnt=0
+          # Separate device, enough room for a 16 GiB file plus slack, and writable.
+          if [ -n "${MNT_DEV:-}" ] && [ "$MNT_DEV" != "$ROOT_DEV" ] \
+             && [ "${MNT_AVAIL_KB:-0}" -gt $((20 * 1024 * 1024)) ] \
+             && sudo test -w /mnt; then
+            use_mnt=1
+          fi
+
+          if [ "$use_mnt" = "1" ]; then
+            SWAPFILE=/mnt/swapfile-extra
+            WANT_MB=$TARGET_MB
+            echo "swap placement: /mnt (separate fs, ${MNT_AVAIL_KB}KB free) - does not touch /"
+          else
+            SWAPFILE=/swapfile-extra
+            WANT_MB=$ROOT_TARGET_MB
+            echo "swap placement: / (mnt not separable or too small) - capped at ${WANT_MB}MB total"
+          fi
+
+          ADD_MB=$(( WANT_MB - CUR_MB ))
+          if [ "$ADD_MB" -gt 512 ]; then
+            # Never let the swapfile itself push / below the 40 GiB out/ budget.
+            if [ "${SWAPFILE#/mnt}" = "$SWAPFILE" ]; then
+              ROOT_AVAIL_KB=$(df -P / | awk 'NR==2{print $4}')
+              SAFE_KB=$(( ROOT_AVAIL_KB - 44 * 1024 * 1024 ))
+              MAX_MB=$(( SAFE_KB / 1024 ))
+              echo "root_avail_kb=$ROOT_AVAIL_KB safe_extra_mb=$MAX_MB requested_extra_mb=$ADD_MB"
+              if [ "$MAX_MB" -lt "$ADD_MB" ]; then
+                [ "$MAX_MB" -lt 0 ] && MAX_MB=0
+                echo "::warning::capping swap growth at ${MAX_MB}MB to protect the 40 GiB out/ budget"
+                ADD_MB=$MAX_MB
+              fi
+            fi
+          fi
+
+          if [ "$ADD_MB" -gt 512 ]; then
+            echo "creating swap: path=$SWAPFILE size=${ADD_MB}MB"
+            sudo rm -f "$SWAPFILE"
+            sudo fallocate -l "${ADD_MB}M" "$SWAPFILE" \
+              || sudo dd if=/dev/zero of="$SWAPFILE" bs=1M count="$ADD_MB" status=none
             sudo chmod 600 "$SWAPFILE"
             sudo mkswap "$SWAPFILE"
             sudo swapon "$SWAPFILE"
+          else
+            echo "swap growth not worthwhile (extra=${ADD_MB}MB) - keeping current ${CUR_MB}MB"
           fi
+
           swapon --show; free -h
+          NEW_MB=$(free -m | awk '/^Swap:/{print $2}')
+          echo "final_swap_mb=${NEW_MB}"
 
       - name: Install build dependencies
         shell: bash
@@ -364,9 +416,58 @@ jobs:
           tail -20 "$GITHUB_WORKSPACE/lunch.log" || true
           [ "$LUNCH_RC" -eq 0 ] || { echo "::error::lunch failed"; exit 1; }
           # shellcheck disable=SC2016
-          echo "cores=$(nproc) mem=$(free -g | awk '/^Mem:/{print $2}')G"
-          mka recoveryimage -j"$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          echo "cores=$(nproc) mem=$(free -g | awk '/^Mem:/{print $2}')G swap=$(free -g | awk '/^Swap:/{print $2}')G"
+
+          # ---- peak-memory control -------------------------------------------------
+          # The previous run died with exit 143 (SIGTERM) 5m22s into soong_build
+          # with no OOM text and no disk error: the runner killed the process
+          # group. The runner only has 15.6 GB RAM and AOSP itself warns that
+          # 16 GB is the floor. Two levers, both cheap:
+          #   GOGC=40  - collect garbage at 40% heap growth instead of 100%, so
+          #              soong_build's RSS peak drops instead of doubling first.
+          #   -j2      - halve the number of concurrent cc1plus/linker processes.
+          # Keep it exported so the ninja-spawned children inherit it.
+          export GOGC=40
+          JOBS=2
+          echo "GOGC=$GOGC JOBS=$JOBS"
+
+          # ---- live telemetry ------------------------------------------------------
+          # Runs every 30 s straight to stdout, so the numbers survive even when the
+          # step is SIGKILLed and the `if: always()` steps never run (that is
+          # exactly what happened last round: telemetry was skipped entirely).
+          # `du -sh out` is deliberately shallow - a deep du stalls on 40+ GB.
+          mon() {
+            while :; do
+              local ts mem_u mem_a swp_u swp_f disk_a outsz
+              ts=$(date -u +%H:%M:%S)
+              # free's Swap "available" column is often blank; use the real
+              # usage delta instead so the line is never half-empty.
+              read -r mem_u mem_a < <(free -m | awk '/^Mem:/{print $3" "$7}')
+              read -r swp_u < <(free -m | awk '/^Swap:/{print $3}')
+              swp_f=$(free -m | awk '/^Swap:/{print $2-$3}')
+              disk_a=$(df -h / | awk 'NR==2{print $4}')
+              outsz=$(du -sh "$ANDROID_SRC/out" 2>/dev/null | awk '{print $1}')
+              echo "[MON] $ts mem_used=${mem_u:-?}M mem_avail=${mem_a:-?}M swap_used=${swp_u:-0}M swap_free=${swp_f:-0}M disk_avail=${disk_a:-?} out=${outsz:-none}"
+              sleep 30
+            done
+          }
+          mon &
+          MON_PID=$!
+          echo "monitor_pid=$MON_PID"
+          # Emit one sample immediately so even a fast failure leaves a baseline.
+          sleep 1
+          # Must not block the step on exit, and must not change the exit status:
+          # a bare `trap 'kill ...' EXIT` preserves $? because kill's own status
+          # does not become the script's.
+          trap 'kill "$MON_PID" 2>/dev/null || true' EXIT
+
+          set -o pipefail
+          mka recoveryimage -j"$JOBS" 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
           RC=${PIPESTATUS[0]}
+          # Stop the sampler explicitly so the log is complete before we assert.
+          kill "$MON_PID" 2>/dev/null || true
+          wait "$MON_PID" 2>/dev/null || true
+          trap - EXIT
           echo "mka_rc=$RC"
           [ "$RC" -eq 0 ] || { echo "::error::mka recoveryimage failed (rc=$RC)"; tail -100 "$GITHUB_WORKSPACE/build.log"; exit 1; }
           IMG=$(find out/target/product/cepheus -maxdepth 1 -name 'recovery*.img' -printf '%f %s\n' | sort)
