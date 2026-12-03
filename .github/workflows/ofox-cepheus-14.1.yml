@@ -178,32 +178,76 @@ jobs:
 
           cd "$ANDROID_SRC"
 
-          # ---- anti-false-success: no .rej / .orig anywhere ----------------
-          # orangefox_sync.sh only aborts on patch_minimal_manifest. patch_system_repos
-          # and patch_vendor_twrp merely echo "Error! Failed to patch ..." and carry
-          # on. A tree that synced but silently failed to patch looks identical to a
-          # healthy one until the build breaks hours later, so check for the residue
-          # that `patch` leaves behind and for the failure strings in the log.
-          REJ=$(find . -path ./out -prune -o -name '*.rej' -print 2>/dev/null | head -20)
-          ORIG=$(find . -path ./out -prune -o -name '*.orig' -print 2>/dev/null | head -20)
-          if [ -n "$REJ" ]; then
-            echo "::error::rejected patch hunks present (.rej):"
-            echo "$REJ"
+          # ---- anti-false-success: no .rej / .orig in the patched trees ------
+          # orangefox_sync.sh only aborts inside patch_minimal_manifest.
+          # patch_system_repos and patch_vendor_twrp merely echo
+          # "Error! Failed to patch ..." and carry on, so a tree that synced but
+          # failed to patch looks identical to a healthy one for hours.
+          #
+          # Two bugs in the first version, both fixed here:
+          #  1. `find .` was not excluding ./.repo, and repo's own git/manifest
+          #     objects legitimately contain *.rej files. That produced a false
+          #     positive that killed run 47012315267 even though all four patches
+          #     reported "patched successfully".
+          #  2. every branch died under `set -e -o pipefail` before its message
+          #     reached the log, so the step failed with no reason given.
+          # Both are addressed: the scan is scoped to directories the patches
+          # actually touch, and every failure path prints first, then exits.
+          fail_check() {
+            # $1 = short reason, $2 = detail (may be multiline)
+            printf '::error::%s\n' "$1"
+            printf '%s\n' "$2" | head -n 20
+            {
+              printf '### patch check failed\n\n'
+              printf '**%s**\n\n' "$1"
+              printf '```\n'
+              printf '%s\n' "$2" | head -n 20
+              printf '```\n'
+            } >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
             exit 1
+          }
+
+          scan_roots=""
+          for d in build system vendor device bootable external; do
+            [ -d "$d" ] && scan_roots="$scan_roots $d"
+          done
+          echo "patch residue scan roots:$scan_roots"
+
+          # set +e around the scan: `find | head` can return 141 (SIGPIPE) under
+          # pipefail, and that must not be mistaken for "clean" or for a failure.
+          set +e
+          REJ=""
+          ORIG=""
+          for d in $scan_roots; do
+            r=$(find "$d" \( -path '*/.repo' -o -path '*/.git' -o -path '*/out' \) -prune \
+                  -o -name '*.rej' -print 2>/dev/null | head -n 20)
+            [ -n "$r" ] && REJ="${REJ}${r}"$'\n'
+            o=$(find "$d" \( -path '*/.repo' -o -path '*/.git' -o -path '*/out' \) -prune \
+                  -o -name '*.orig' -print 2>/dev/null | head -n 20)
+            [ -n "$o" ] && ORIG="${ORIG}${o}"$'\n'
+          done
+          # Also look at the manifest dir explicitly - it lives under .repo, but a
+          # failed remove-minimal patch is exactly what we need to catch there.
+          if [ -f .repo/manifests/remove-minimal.xml.rej ]; then
+            REJ="${REJ}.repo/manifests/remove-minimal.xml.rej"$'\n'
           fi
-          if [ -n "$ORIG" ]; then
-            echo "::error::patch backup files present (.orig):"
-            echo "$ORIG"
-            exit 1
+          LOGFAIL=$(grep -nE 'Error! Failed to patch|Reversed \(or previously applied\) patch' \
+                      "$GITHUB_WORKSPACE/sync.log" 2>/dev/null | head -n 20)
+          LOGFAIL_RC=$?
+          set -e
+
+          echo "rej_hits=$(printf '%s' "$REJ" | grep -c . || true) orig_hits=$(printf '%s' "$ORIG" | grep -c . || true) logfail_hits=$(printf '%s' "$LOGFAIL" | grep -c . || true)"
+
+          if [ -n "$(printf '%s' "$REJ" | tr -d '[:space:]')" ]; then
+            fail_check "rejected patch hunks present (.rej)" "$REJ"
           fi
-          if grep -nE 'Error! Failed to patch|failed to patch|Reversed \(or previously applied\) patch' \
-               "$GITHUB_WORKSPACE/sync.log" >/dev/null 2>&1; then
-            echo "::error::sync log reports a failed patch:"
-            grep -nE 'Error! Failed to patch|failed to patch|Reversed \(or previously applied\) patch' \
-              "$GITHUB_WORKSPACE/sync.log" || true
-            exit 1
+          if [ -n "$(printf '%s' "$ORIG" | tr -d '[:space:]')" ]; then
+            fail_check "patch backup files present (.orig)" "$ORIG"
           fi
-          echo "PATCH CLEANUP OK (no .rej/.orig, no failure strings)"
+          if [ -n "$(printf '%s' "$LOGFAIL" | tr -d '[:space:]')" ]; then
+            fail_check "sync log reports a failed patch" "$LOGFAIL"
+          fi
+          echo "PATCH CLEANUP OK (no .rej/.orig in scan roots, no failure strings)"
 
           # ---- anti-false-success: each of the 4 patches actually landed ----
           # Grep for a line each patch uniquely introduces, not for the absence of
@@ -211,44 +255,44 @@ jobs:
           check_landed() {
             local file="$1" pat="$2" label="$3"
             if [ ! -f "$file" ]; then
-              echo "::error::$label: target file missing: $file"
-              return 1
+              fail_check "$label: target file missing" "$file"
             fi
             if ! grep -qF "$pat" "$file"; then
-              echo "::error::$label: patch not applied (missing marker in $file)"
-              return 1
+              # Print the surrounding evidence so the marker can be re-calibrated
+              # from the log without another 13-minute sync.
+              fail_check "$label: patch not applied (marker '$pat' absent from $file)" \
+                "$(printf 'expected marker: %s\nactual first lines of %s:\n%s' \
+                     "$pat" "$file" "$(head -n 30 "$file")")"
             fi
             echo "PATCH $label OK"
             return 0
           }
 
-          rc=0
+          # check_landed calls fail_check, which prints and exits, so each call
+          # below is simply fatal on failure - no rc aggregation needed.
           # patch-manifest-fox_14.1.diff -> build/core/Makefile (FOX_VENDOR_CMD hook)
-          check_landed "build/core/Makefile" 'FOX_VENDOR_CMD="Fox_After_Recovery_Image"' "manifest/Makefile" || rc=1
+          check_landed "build/core/Makefile" 'FOX_VENDOR_CMD="Fox_After_Recovery_Image"' "manifest/Makefile"
           # patch-manifest-fox_14.1.diff -> build/make/envsetup.sh (orangefox_envsetup)
-          check_landed "build/make/envsetup.sh" 'function orangefox_envsetup()' "manifest/envsetup" || rc=1
+          check_landed "build/make/envsetup.sh" 'function orangefox_envsetup()' "manifest/envsetup"
           # patch-remove-minimal-fox_14.1.diff -> .repo/manifests/remove-minimal.xml.
-          # Check it is still a valid manifest after patching, not that a specific
-          # line exists: the patch only adds/normalises remove-project entries.
+          # Assert it is still a valid manifest after patching rather than that a
+          # specific line exists: the patch only adds/normalises remove-project rows.
           if [ ! -f ".repo/manifests/remove-minimal.xml" ]; then
-            echo "::error::remove-minimal patch: .repo/manifests/remove-minimal.xml missing"
-            rc=1
-          elif ! grep -q '<remove-project' ".repo/manifests/remove-minimal.xml"; then
-            echo "::error::remove-minimal patch: file has no remove-project entries"
-            rc=1
-          else
-            echo "PATCH remove-minimal OK ($(grep -c '<remove-project' .repo/manifests/remove-minimal.xml) entries)"
+            fail_check "remove-minimal patch: target missing" ".repo/manifests/remove-minimal.xml"
           fi
+          if ! grep -q '<remove-project' ".repo/manifests/remove-minimal.xml"; then
+            fail_check "remove-minimal patch: no remove-project entries" \
+              "$(head -n 20 .repo/manifests/remove-minimal.xml)"
+          fi
+          echo "PATCH remove-minimal OK ($(grep -c '<remove-project' .repo/manifests/remove-minimal.xml) entries)"
           # patch-vendor-twrp-fox_14.1.diff -> vendor/twrp/config/BoardConfigSoong.mk
-          check_landed "vendor/twrp/config/BoardConfigSoong.mk" 'include bootable/recovery/orangefox_soong.mk' "vendor-twrp/BoardConfigSoong" || rc=1
+          check_landed "vendor/twrp/config/BoardConfigSoong.mk" 'include bootable/recovery/orangefox_soong.mk' "vendor-twrp/BoardConfigSoong"
           # patch-vendor-twrp-fox_14.1.diff -> vendor/twrp/build/soong/Android.bp
-          check_landed "vendor/twrp/build/soong/Android.bp" 'tw_no_haptics' "vendor-twrp/soong" || rc=1
+          check_landed "vendor/twrp/build/soong/Android.bp" 'tw_no_haptics' "vendor-twrp/soong"
           # patch-system-fox_14.1.diff -> system/vold/Android.bp (weaver NDK)
-          check_landed "system/vold/Android.bp" 'android.hardware.weaver-V2-ndk' "system/vold" || rc=1
+          check_landed "system/vold/Android.bp" 'android.hardware.weaver-V2-ndk' "system/vold"
           # patch-system-fox_14.1.diff -> system/core/fs_mgr/liblp
-          check_landed "system/core/fs_mgr/liblp/builder.cpp" 'builder' "system/liblp" || rc=1
-
-          [ "$rc" -eq 0 ] || { echo "::error::one or more fox_14.1 patches did not land - refusing to continue with a half-patched tree"; exit 1; }
+          check_landed "system/core/fs_mgr/liblp/builder.cpp" 'GrowBlockDevicesToLiveSize' "system/liblp"
 
           # ---- the tree must really be A14, not something else ---------------
           for p in build/make/core/main.mk bootable/recovery/orangefox.mk \
