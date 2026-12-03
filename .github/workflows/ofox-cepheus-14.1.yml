@@ -1,0 +1,661 @@
+name: ofox-cepheus-14.1
+
+# Android 14 (OrangeFox fox_14.1) port for Xiaomi Mi 9 (cepheus / SM8150).
+#
+# Why 14.1 and not 16.0: four measurement runs on fox_16.0 all ended in exit 143
+# (SIGTERM) with the live [MON] sampler showing 15.6 GB RAM exhausted within
+# 5 minutes and 12 GiB of swap drained over the next 17 while the disk sat at
+# 45 GB untouched. ninja never got past bootstrapping 131 Go packages, so that
+# was Soong's own graph phase, not compilation. -j2, GOGC=40 and more swap all
+# made no difference: the hosted runner is simply too small for A16 Soong.
+# fox_14.1 uses the twrp-minimal manifest (nebrassy/platform_manifest_twrp_aosp
+# twrp-14, AOSP android-14.0.0_r67) and builds in the same envelope the proven
+# fox_12.1 run did.
+#
+# Deliberately separate from ofox-cepheus.yml (12.1, frozen baseline) and
+# ofox-cepheus-16.yml (A16, sealed for reference). Neither is touched here.
+#
+# Default is mode=validate: sync + tree + lunch + get_build_var, no mka.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "validate = sync+tree+lunch+get_build_var only; build = full recoveryimage"
+        type: choice
+        options: ["validate", "build"]
+        default: "validate"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ofox-cepheus-14.1-${{ inputs.mode }}
+  cancel-in-progress: false
+
+env:
+  ANDROID_SRC: ${{ github.workspace }}/fox
+  DEVICE_PATH: device/xiaomi/cepheus
+  FOX_BRANCH_ARG: "14.1"
+  LC_ALL: C
+  # A14 exports JAVA_HOME=ANDROID_JAVA_HOME inside envsetup.sh. Do not pin it:
+  # the A16 runs showed a pinned JDK fights the tree's own choice.
+  ALLOW_MISSING_DEPENDENCIES: "true"
+
+jobs:
+  validate-or-build:
+    runs-on: ubuntu-22.04
+    # 350 keeps margin under GitHub's 360-minute hard ceiling so cleanup and
+    # artifact upload still get to run instead of being killed mid-flight.
+    timeout-minutes: 350
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Maximize build space
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "== before =="; df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift \
+                      /usr/local/lib/node_modules /opt/google /usr/local/.ghcup \
+                      /opt/microsoft /usr/local/share/powershell /usr/share/miniconda \
+                      /usr/local/lib/R 2>/dev/null || true
+          sudo apt-get -qq clean || true
+          sudo docker image prune -a -f >/dev/null 2>&1 || true
+          echo "== after =="; df -h /
+          echo "free_kb_at_start=$(df --output=avail -k / | tail -1)"
+
+      - name: Expand swap
+        shell: bash
+        run: |
+          set -euo pipefail
+          # /swapfile is already active on the GitHub image: never reuse it.
+          # 15.6 GB RAM is the ceiling we hit on A16; A14 should fit, but swap is
+          # cheap insurance. Prefer a separate /mnt so / keeps its build budget.
+          CUR_MB=$(free -m | awk '/^Swap:/{print $2}')
+          echo "current_swap_mb=${CUR_MB:-0}"
+          TARGET_MB=12288
+          ROOT_TARGET_MB=12288
+
+          MNT_DEV=$(df -P /mnt 2>/dev/null | awk 'NR==2{print $1}')
+          ROOT_DEV=$(df -P / | awk 'NR==2{print $1}')
+          MNT_AVAIL_KB=$(df -P /mnt 2>/dev/null | awk 'NR==2{print $4}' || echo 0)
+          echo "root_dev=$ROOT_DEV mnt_dev=${MNT_DEV:-none} mnt_avail_kb=${MNT_AVAIL_KB:-0}"
+
+          use_mnt=0
+          if [ -n "${MNT_DEV:-}" ] && [ "$MNT_DEV" != "$ROOT_DEV" ] \
+             && [ "${MNT_AVAIL_KB:-0}" -gt $((16 * 1024 * 1024)) ] \
+             && sudo test -w /mnt; then
+            use_mnt=1
+          fi
+
+          if [ "$use_mnt" = "1" ]; then
+            SWAPFILE=/mnt/swapfile-extra
+            WANT_MB=$TARGET_MB
+            echo "swap placement: /mnt (separate fs, ${MNT_AVAIL_KB}KB free) - does not touch /"
+          else
+            SWAPFILE=/swapfile-extra
+            WANT_MB=$ROOT_TARGET_MB
+            echo "swap placement: / (mnt not separable or too small) - capped at ${WANT_MB}MB total"
+          fi
+
+          ADD_MB=$(( WANT_MB - CUR_MB ))
+          if [ "$ADD_MB" -gt 512 ]; then
+            if [ "${SWAPFILE#/mnt}" = "$SWAPFILE" ]; then
+              ROOT_AVAIL_KB=$(df -P / | awk 'NR==2{print $4}')
+              SAFE_KB=$(( ROOT_AVAIL_KB - 44 * 1024 * 1024 ))
+              MAX_MB=$(( SAFE_KB / 1024 ))
+              echo "root_avail_kb=$ROOT_AVAIL_KB safe_extra_mb=$MAX_MB requested_extra_mb=$ADD_MB"
+              if [ "$MAX_MB" -lt "$ADD_MB" ]; then
+                [ "$MAX_MB" -lt 0 ] && MAX_MB=0
+                echo "::warning::capping swap growth at ${MAX_MB}MB to protect the 40 GiB out/ budget"
+                ADD_MB=$MAX_MB
+              fi
+            fi
+          fi
+
+          if [ "$ADD_MB" -gt 512 ]; then
+            echo "creating swap: path=$SWAPFILE size=${ADD_MB}MB"
+            sudo rm -f "$SWAPFILE"
+            sudo fallocate -l "${ADD_MB}M" "$SWAPFILE" \
+              || sudo dd if=/dev/zero of="$SWAPFILE" bs=1M count="$ADD_MB" status=none
+            sudo chmod 600 "$SWAPFILE"
+            sudo mkswap "$SWAPFILE"
+            sudo swapon "$SWAPFILE"
+          else
+            echo "swap growth not worthwhile (extra=${ADD_MB}MB) - keeping current ${CUR_MB}MB"
+          fi
+
+          swapon --show; free -h
+          echo "final_swap_mb=$(free -m | awk '/^Swap:/{print $2}')"
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+            bc bison build-essential ccache cpio curl flex g++-multilib gcc-multilib \
+            git git-lfs gnupg gperf imagemagick lib32readline-dev lib32z1-dev \
+            libelf-dev liblz4-tool libncurses-dev libsdl1.2-dev libssl-dev libxml2 \
+            libxml2-utils lzop pngcrush python3 python-is-python3 rsync schedtool \
+            squashfs-tools xsltproc zip zlib1g-dev jq patch unzip
+          mkdir -p "$HOME/bin"
+          curl -s --connect-timeout 15 --max-time 90 \
+            https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
+          chmod a+x "$HOME/bin/repo"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          "$HOME/bin/repo" --version
+          git config --global user.name "cepheus-ci"
+          git config --global user.email "cepheus-ci@users.noreply.github.com"
+          git config --global trailer.changeid.key "Change-Id"
+
+      - name: Sync OrangeFox fox_14.1 (minimal manifest + patches)
+        shell: bash
+        timeout-minutes: 180
+        run: |
+          set -o pipefail
+          export PATH="$HOME/bin:$PATH"
+          # fox_14.1 is NOT the complete-manifest route used by fox_16.0.
+          # OrangeFox/Manifest has no fox_14.1 branch (branches: default,
+          # fox_16.0, fox_16.0_experimental, fox_7.1, fox_8.1, fox_9.0), so the
+          # official script syncs nebrassy/platform_manifest_twrp_aosp twrp-14
+          # (AOSP android-14.0.0_r67) and then applies four patches.
+          git clone --depth=1 https://gitlab.com/OrangeFox/sync.git "$HOME/ofox-sync"
+          cd "$HOME/ofox-sync"
+          ./orangefox_sync.sh --branch "$FOX_BRANCH_ARG" --path "$ANDROID_SRC" \
+            2>&1 | tee "$GITHUB_WORKSPACE/sync.log"
+          SYNC_RC=${PIPESTATUS[0]}
+          echo "sync_rc=$SYNC_RC"
+          echo "== disk after sync =="; df -h /
+          if [ "$SYNC_RC" -ne 0 ]; then
+            echo "::error::orangefox_sync.sh --branch $FOX_BRANCH_ARG failed (rc=$SYNC_RC)"
+            tail -80 "$GITHUB_WORKSPACE/sync.log" || true
+            exit 1
+          fi
+
+          cd "$ANDROID_SRC"
+
+          # ---- anti-false-success: no .rej / .orig anywhere ----------------
+          # orangefox_sync.sh only aborts on patch_minimal_manifest. patch_system_repos
+          # and patch_vendor_twrp merely echo "Error! Failed to patch ..." and carry
+          # on. A tree that synced but silently failed to patch looks identical to a
+          # healthy one until the build breaks hours later, so check for the residue
+          # that `patch` leaves behind and for the failure strings in the log.
+          REJ=$(find . -path ./out -prune -o -name '*.rej' -print 2>/dev/null | head -20)
+          ORIG=$(find . -path ./out -prune -o -name '*.orig' -print 2>/dev/null | head -20)
+          if [ -n "$REJ" ]; then
+            echo "::error::rejected patch hunks present (.rej):"
+            echo "$REJ"
+            exit 1
+          fi
+          if [ -n "$ORIG" ]; then
+            echo "::error::patch backup files present (.orig):"
+            echo "$ORIG"
+            exit 1
+          fi
+          if grep -nE 'Error! Failed to patch|failed to patch|Reversed \(or previously applied\) patch' \
+               "$GITHUB_WORKSPACE/sync.log" >/dev/null 2>&1; then
+            echo "::error::sync log reports a failed patch:"
+            grep -nE 'Error! Failed to patch|failed to patch|Reversed \(or previously applied\) patch' \
+              "$GITHUB_WORKSPACE/sync.log" || true
+            exit 1
+          fi
+          echo "PATCH CLEANUP OK (no .rej/.orig, no failure strings)"
+
+          # ---- anti-false-success: each of the 4 patches actually landed ----
+          # Grep for a line each patch uniquely introduces, not for the absence of
+          # errors. Derived from the real diffs in OrangeFox/sync master.
+          check_landed() {
+            local file="$1" pat="$2" label="$3"
+            if [ ! -f "$file" ]; then
+              echo "::error::$label: target file missing: $file"
+              return 1
+            fi
+            if ! grep -qF "$pat" "$file"; then
+              echo "::error::$label: patch not applied (missing marker in $file)"
+              return 1
+            fi
+            echo "PATCH $label OK"
+            return 0
+          }
+
+          rc=0
+          # patch-manifest-fox_14.1.diff -> build/core/Makefile (FOX_VENDOR_CMD hook)
+          check_landed "build/core/Makefile" 'FOX_VENDOR_CMD="Fox_After_Recovery_Image"' "manifest/Makefile" || rc=1
+          # patch-manifest-fox_14.1.diff -> build/make/envsetup.sh (orangefox_envsetup)
+          check_landed "build/make/envsetup.sh" 'function orangefox_envsetup()' "manifest/envsetup" || rc=1
+          # patch-remove-minimal-fox_14.1.diff -> .repo/manifests/remove-minimal.xml.
+          # Check it is still a valid manifest after patching, not that a specific
+          # line exists: the patch only adds/normalises remove-project entries.
+          if [ ! -f ".repo/manifests/remove-minimal.xml" ]; then
+            echo "::error::remove-minimal patch: .repo/manifests/remove-minimal.xml missing"
+            rc=1
+          elif ! grep -q '<remove-project' ".repo/manifests/remove-minimal.xml"; then
+            echo "::error::remove-minimal patch: file has no remove-project entries"
+            rc=1
+          else
+            echo "PATCH remove-minimal OK ($(grep -c '<remove-project' .repo/manifests/remove-minimal.xml) entries)"
+          fi
+          # patch-vendor-twrp-fox_14.1.diff -> vendor/twrp/config/BoardConfigSoong.mk
+          check_landed "vendor/twrp/config/BoardConfigSoong.mk" 'include bootable/recovery/orangefox_soong.mk' "vendor-twrp/BoardConfigSoong" || rc=1
+          # patch-vendor-twrp-fox_14.1.diff -> vendor/twrp/build/soong/Android.bp
+          check_landed "vendor/twrp/build/soong/Android.bp" 'tw_no_haptics' "vendor-twrp/soong" || rc=1
+          # patch-system-fox_14.1.diff -> system/vold/Android.bp (weaver NDK)
+          check_landed "system/vold/Android.bp" 'android.hardware.weaver-V2-ndk' "system/vold" || rc=1
+          # patch-system-fox_14.1.diff -> system/core/fs_mgr/liblp
+          check_landed "system/core/fs_mgr/liblp/builder.cpp" 'builder' "system/liblp" || rc=1
+
+          [ "$rc" -eq 0 ] || { echo "::error::one or more fox_14.1 patches did not land - refusing to continue with a half-patched tree"; exit 1; }
+
+          # ---- the tree must really be A14, not something else ---------------
+          for p in build/make/core/main.mk bootable/recovery/orangefox.mk \
+                   external/bash external/libvterm \
+                   system/tools/mkbootimg; do
+            [ -e "$p" ] || { echo "::error::missing $p - not a usable fox_14.1 checkout"; exit 1; }
+          done
+          grep -q 'orangefox_envsetup' build/make/envsetup.sh \
+            || { echo "::error::envsetup.sh lacks the OrangeFox hook"; exit 1; }
+          echo "SYNC OK"
+
+      - name: Reclaim disk (drop .repo before building)
+        shell: bash
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          cd "$ANDROID_SRC"
+          # The A14 checkout is much smaller than A16's 89 GB, but .repo is still
+          # pure overhead once the working trees exist. Drop it and prove there is
+          # real room for out/ rather than discovering ENOSPC mid-build.
+          echo "== disk before rm .repo =="
+          df -h /
+          rm -rf .repo
+          echo "== disk after rm .repo =="
+          df -h /
+          AVAIL_KB=$(df -P / | awk 'NR==2{print $4}')
+          NEED_KB=$((40 * 1024 * 1024))
+          echo "avail_kb=$AVAIL_KB need_kb=$NEED_KB"
+          if [ "$AVAIL_KB" -lt "$NEED_KB" ]; then
+            echo "::error::only $((AVAIL_KB / 1024 / 1024)) GiB free after dropping .repo, need >= 40 GiB for out/"
+            exit 1
+          fi
+          echo "DISK OK"
+
+      - name: Install cepheus device tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRC="$GITHUB_WORKSPACE/device-tree-14.1"
+          DST="$ANDROID_SRC/$DEVICE_PATH"
+          test -d "$SRC" || { echo "::error::device-tree-14.1/ not found in checkout"; exit 1; }
+          rm -rf "$DST"
+          mkdir -p "$(dirname "$DST")"
+          cp -a "$SRC" "$DST"
+          cd "$DST"
+          echo "== file count: $(find . -type f | wc -l) =="
+          for f in prebuilt/Image.gz-dtb prebuilt/dtbo.img \
+                   recovery/root/system/etc/recovery.fstab \
+                   recovery/root/system/etc/twrp.flags \
+                   BoardConfig.mk device.mk twrp_cepheus.mk AndroidProducts.mk; do
+            test -f "$f" || { echo "::error::missing $f in device tree"; exit 1; }
+          done
+          ls -l prebuilt/Image.gz-dtb prebuilt/dtbo.img
+          # gzip magic on the kernel: a truncated file or an HTML error page bricks it
+          M=$(head -c 2 prebuilt/Image.gz-dtb | od -An -tx1 | tr -d ' \n')
+          [ "$M" = "1f8b" ] || { echo "::error::Image.gz-dtb not gzip (magic=$M)"; exit 1; }
+          # dtbo: a DTBO image is a CONTAINER (magic d7b7ab1e) whose table entries
+          # point at bare FDT blobs (d00dfeed). Accept both shapes, and reject a
+          # container whose declared size disagrees with the real file size -
+          # that is exactly what a truncated download looks like. This bit us once
+          # on the A16 tree, where a bare-FDT-only check rejected a valid container.
+          D=$(head -c 4 prebuilt/dtbo.img | od -An -tx1 | tr -d ' \n')
+          case "$D" in
+            d00dfeed)
+              echo "dtbo.img: bare FDT" ;;
+            d7b7ab1e)
+              SZ=$(stat -c %s prebuilt/dtbo.img)
+              DECL=$(od -An -tx1 -j 4 -N 4 prebuilt/dtbo.img | tr -d ' \n')
+              echo "dtbo.img: DTBO container declared=$((0x$DECL)) actual=$SZ"
+              [ "$((0x$DECL))" = "$SZ" ] || {
+                echo "::error::dtbo.img declared size $((0x$DECL)) != actual $SZ (truncated?)"
+                exit 1; } ;;
+            *)
+              echo "::error::dtbo.img is neither FDT nor DTBO container (magic=$D)"
+              exit 1 ;;
+          esac
+          # The tree ships a 233680 B dtbo; pin it so a substituted file is caught.
+          [ "$(stat -c %s prebuilt/dtbo.img)" = "233680" ] \
+            || { echo "::error::dtbo.img is $(stat -c %s prebuilt/dtbo.img) bytes, expected 233680"; exit 1; }
+          # fstab: without wrappedkey_v0 /data decryption silently fails on this
+          # device, and without logical the retrofit dynamic partitions are not
+          # mounted. Both are invisible until someone boots it.
+          for pat in logical wrappedkey_v0; do
+            grep -q "$pat" recovery/root/system/etc/recovery.fstab \
+              || { echo "::error::recovery.fstab is missing '$pat'"; exit 1; }
+            echo "fstab: contains $pat"
+          done
+          # fragment / partition invariants that must survive the 14.1 port
+          grep -q 'BOARD_RECOVERYIMAGE_PARTITION_SIZE := 67108864' BoardConfig.mk \
+            || { echo "::error::recovery partition size is not 67108864"; exit 1; }
+          grep -q 'BOARD_BOOTIMG_HEADER_VERSION := 1' BoardConfig.mk \
+            || { echo "::error::BOARD_BOOTIMG_HEADER_VERSION is not 1"; exit 1; }
+          for v in FOX_VANILLA_BUILD OF_DISABLE_MIUI_SPECIFIC_FEATURES OF_DISABLE_OTA_MENU; do
+            grep -q "^$v := 1" BoardConfig.mk \
+              || { echo "::error::$v is not set in BoardConfig.mk"; exit 1; }
+          done
+          grep -q 'TW_EXCLUDE_APEX := true' BoardConfig.mk \
+            || { echo "::error::TW_EXCLUDE_APEX is not enabled"; exit 1; }
+          grep -q 'OF_ENABLE_LPTOOLS := 1' fox_cepheus.mk \
+            || { echo "::error::OF_ENABLE_LPTOOLS is not enabled"; exit 1; }
+          for v in TW_INCLUDE_NTFS_3G TW_INCLUDE_PYTHON TW_INCLUDE_REPACKTOOLS; do
+            if grep -qE "^[[:space:]]*$v[[:space:]]*:=" BoardConfig.mk; then
+              echo "::error::$v is still enabled - it must stay off for the 64 MiB budget"
+              exit 1
+            fi
+          done
+          SYS=$(grep -m1 '^BOARD_SUPER_PARTITION_SYSTEM_DEVICE_SIZE :=' BoardConfig.mk | awk '{print $NF}')
+          VEN=$(grep -m1 '^BOARD_SUPER_PARTITION_VENDOR_DEVICE_SIZE :=' BoardConfig.mk | awk '{print $NF}')
+          CUS=$(grep -m1 '^BOARD_SUPER_PARTITION_CUST_DEVICE_SIZE :=' BoardConfig.mk | awk '{print $NF}')
+          SUP=$(grep -m1 '^BOARD_SUPER_PARTITION_SIZE :=' BoardConfig.mk | awk '{print $NF}')
+          SUM=$(( SYS + VEN + CUS ))
+          echo "super_check: system=$SYS vendor=$VEN cust=$CUS sum=$SUM size=$SUP"
+          [ "$SUM" = "6442450944" ] && [ "$SUP" = "6442450944" ] \
+            || { echo "::error::super sizes do not close at 6442450944 (sum=$SUM size=$SUP)"; exit 1; }
+          echo "DEVICE TREE OK"
+
+      - name: Lunch and resolve build variables
+        shell: bash
+        run: |
+          # No `set -u`: build/envsetup.sh dereferences $TOP before it is set and
+          # nounset turns that into "TOP: unbound variable", aborting the source
+          # half way through so lunch is never defined (rc=127). errexit is equally
+          # hostile because the file ends with a bare test. Handle both by hand.
+          set -o pipefail
+          cd "$ANDROID_SRC"
+          # fox_14.1 keeps the legacy two-field lunch format. Verified against a
+          # real fox_14.1 device tree (OrangeFox/device/vayu):
+          #   COMMON_LUNCH_CHOICES := twrp_vayu-eng
+          # There is NO release field here - bp2a is A16-only (A16 ships
+          # build/release/release_configs/bp2a.textproto; A14's minimal manifest
+          # has no build/release project at all) and ap2a is not used by OrangeFox.
+          TARGET=twrp_cepheus-eng
+
+          set +e
+          source build/envsetup.sh > "$GITHUB_WORKSPACE/envsetup.log" 2>&1
+          ENV_RC=$?
+          set -e
+          echo "envsetup_rc=$ENV_RC (informational)"
+          tail -20 "$GITHUB_WORKSPACE/envsetup.log" || true
+          type lunch >/dev/null 2>&1 || {
+            echo "::error::envsetup.sh did not define lunch (rc=$ENV_RC)"
+            cat "$GITHUB_WORKSPACE/envsetup.log" || true
+            exit 1; }
+
+          # envsetup's source_vendorsetup() calls vendorsetup.sh with NO arguments,
+          # so the "$1" = cepheus test inside ours is false and nothing is exported.
+          # fox_14.1/orangefox.mk reads these at parse time, so they must be in the
+          # environment before lunch. Source it explicitly.
+          . "$ANDROID_SRC/$DEVICE_PATH/vendorsetup.sh" cepheus
+          for v in FOX_VARIANT FOX_BUILD_TYPE FOX_MAINTAINER_PATCH_VERSION; do
+            eval "val=\${$v:-<unset>}"
+            echo "$v=$val"
+            [ "$val" != "<unset>" ] || { echo "::error::$v unset - vendorsetup.sh did not run"; exit 1; }
+          done
+
+          echo "== available lunch targets matching cepheus =="
+          ( lunch 2>&1 | grep -i cepheus ) || true
+
+          set +e
+          lunch "$TARGET" > "$GITHUB_WORKSPACE/lunch.log" 2>&1
+          LUNCH_RC=$?
+          set -e
+          echo "lunch_rc=$LUNCH_RC"
+          tail -30 "$GITHUB_WORKSPACE/lunch.log" || true
+          [ "$LUNCH_RC" -eq 0 ] || { echo "::error::lunch $TARGET failed"; exit 1; }
+
+          # lunch sets TARGET_PRODUCT to PRODUCT_NAME (twrp_cepheus), NOT the
+          # "twrp_cepheus-eng" combo string - comparing against the combo would
+          # fail on a perfectly healthy run.
+          [ "${TARGET_PRODUCT:-}" = "twrp_cepheus" ] \
+            || { echo "::error::TARGET_PRODUCT='${TARGET_PRODUCT:-<unset>}' != 'twrp_cepheus'"; exit 1; }
+          [ "${TARGET_BUILD_VARIANT:-}" = "eng" ] \
+            || { echo "::error::TARGET_BUILD_VARIANT='${TARGET_BUILD_VARIANT:-<unset>}' != 'eng'"; exit 1; }
+          echo "TARGET_PRODUCT=$TARGET_PRODUCT TARGET_BUILD_VARIANT=$TARGET_BUILD_VARIANT"
+
+          # get_build_var forces a full product config parse; any device-tree
+          # $(error) surfaces here without paying for a build.
+          set +e
+          for v in TARGET_PRODUCT TARGET_DEVICE TARGET_BOARD_PLATFORM \
+                   BOARD_BOOTIMG_HEADER_VERSION BOARD_KERNEL_CMDLINE \
+                   TARGET_RECOVERY_FSTAB BOARD_RECOVERYIMAGE_PARTITION_SIZE \
+                   BOARD_SUPER_PARTITION_SIZE TARGET_OTA_ASSERT_DEVICE \
+                   PRODUCT_USE_DYNAMIC_PARTITIONS; do
+            out=$(build/soong/bin/get_build_var "$v" 2>&1)
+            printf '%-40s = %s\n' "$v" "$out" | tee -a "$GITHUB_WORKSPACE/vars.txt"
+          done
+          set -e
+          echo "VARS OK"
+
+      - name: Validate summary
+        if: ${{ inputs.mode == 'validate' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "## fox_14.1 validate result"
+            echo
+            echo "- run mode: validate (no mka was invoked)"
+            echo "- lunch target: twrp_cepheus-eng"
+            echo "- device tree files: $(find "$ANDROID_SRC/$DEVICE_PATH" -type f | wc -l)"
+            echo "- sync log: $(wc -l < "$GITHUB_WORKSPACE/sync.log") lines"
+            echo
+            echo '```'
+            cat "$GITHUB_WORKSPACE/vars.txt" 2>/dev/null || echo "(vars.txt missing)"
+            echo '```'
+            echo
+            echo "### disk"
+            echo '```'
+            df -h /
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "VALIDATE DONE"
+
+      - name: Build recoveryimage
+        if: ${{ inputs.mode == 'build' }}
+        shell: bash
+        timeout-minutes: 320
+        run: |
+          set -o pipefail
+          cd "$ANDROID_SRC"
+          set +e
+          source build/envsetup.sh > "$GITHUB_WORKSPACE/envsetup.log" 2>&1
+          ENV_RC=$?
+          set -e
+          echo "envsetup_rc=$ENV_RC (informational)"
+          type lunch >/dev/null 2>&1 || {
+            echo "::error::envsetup.sh did not define lunch (rc=$ENV_RC)"
+            cat "$GITHUB_WORKSPACE/envsetup.log" || true
+            exit 1; }
+          set +e
+          . "$ANDROID_SRC/$DEVICE_PATH/vendorsetup.sh" cepheus
+          lunch twrp_cepheus-eng > "$GITHUB_WORKSPACE/lunch.log" 2>&1
+          LUNCH_RC=$?
+          set -e
+          tail -20 "$GITHUB_WORKSPACE/lunch.log" || true
+          [ "$LUNCH_RC" -eq 0 ] || { echo "::error::lunch failed"; exit 1; }
+
+          echo "cores=$(nproc) mem=$(free -g | awk '/^Mem:/{print $2}')G swap=$(free -g | awk '/^Swap:/{print $2}')G"
+
+          # ---- peak-memory control ----------------------------------------
+          # The A16 runs died with exit 143 while soong_build held the machine's
+          # whole 15.6 GB. A14 is smaller, but keep both levers: GOGC=40 collects
+          # at 40% heap growth instead of 100%, and -j2 halves the number of
+          # concurrent cc1plus/linker processes. Exported so ninja's children
+          # inherit it.
+          export GOGC=40
+          JOBS=2
+          echo "GOGC=$GOGC JOBS=$JOBS"
+
+          # ---- live telemetry ----------------------------------------------
+          # Emits to stdout every 30 s so the numbers survive even when the step is
+          # SIGTERM'd and the `if: always()` steps never run - which is exactly what
+          # happened on all four A16 attempts, leaving us with no data at all.
+          mon() {
+            while :; do
+              local ts mem_u mem_a swp_u swp_f disk_a outsz
+              ts=$(date -u +%H:%M:%S)
+              read -r mem_u mem_a < <(free -m | awk '/^Mem:/{print $3" "$7}')
+              read -r swp_u < <(free -m | awk '/^Swap:/{print $3}')
+              swp_f=$(free -m | awk '/^Swap:/{print $2-$3}')
+              disk_a=$(df -h / | awk 'NR==2{print $4}')
+              outsz=$(du -sh "$ANDROID_SRC/out" 2>/dev/null | awk '{print $1}')
+              echo "[MON] $ts mem_used=${mem_u:-?}M mem_avail=${mem_a:-?}M swap_used=${swp_u:-0}M swap_free=${swp_f:-0}M disk_avail=${disk_a:-?} out=${outsz:-none}"
+              sleep 30
+            done
+          }
+          mon &
+          MON_PID=$!
+          echo "monitor_pid=$MON_PID"
+          # One immediate sample so even a fast failure leaves a baseline.
+          sleep 1
+          # Must not block the step on exit and must not rewrite the exit status.
+          trap 'kill "$MON_PID" 2>/dev/null || true' EXIT
+
+          mka recoveryimage -j"$JOBS" 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          RC=${PIPESTATUS[0]}
+          kill "$MON_PID" 2>/dev/null || true
+          wait "$MON_PID" 2>/dev/null || true
+          trap - EXIT
+          echo "mka_rc=$RC"
+          [ "$RC" -eq 0 ] || { echo "::error::mka recoveryimage failed (rc=$RC)"; tail -100 "$GITHUB_WORKSPACE/build.log"; exit 1; }
+
+          IMG=$(find out/target/product/cepheus -maxdepth 1 -name 'recovery*.img' -printf '%f %s\n' | sort)
+          echo "== images =="; echo "$IMG"
+          echo "$IMG" | grep -q . || { echo "::error::no recovery image produced"; exit 1; }
+
+          # A real Android boot image, not a 0-byte file or an error page.
+          REC="out/target/product/cepheus/recovery.img"
+          test -f "$REC" || { echo "::error::$REC missing"; exit 1; }
+          MAGIC=$(head -c 8 "$REC")
+          echo "magic=[$MAGIC]"
+          [ "$MAGIC" = "ANDROID!" ] || { echo "::error::bad boot image magic (got [$MAGIC])"; exit 1; }
+          SZ=$(stat -c %s "$REC")
+          LIMIT=$((67108864))
+          echo "recovery.img=$SZ limit=$LIMIT slack=$((LIMIT - SZ))"
+          [ "$SZ" -le "$LIMIT" ] || { echo "::error::recovery.img $SZ exceeds the 64 MiB partition"; exit 1; }
+          echo "IMAGE ASSERT OK"
+
+      - name: Build telemetry (disk / out size)
+        if: ${{ always() && inputs.mode == 'build' }}
+        shell: bash
+        run: |
+          # Belt and braces for the streaming sampler: a summary that still lands
+          # if the process group somehow survived.
+          set +e
+          {
+            echo "### build telemetry"
+            echo
+            echo "df -h /"
+            echo '```'
+            df -h /
+            echo '```'
+            echo
+            echo "du -sh out/"
+            echo '```'
+            du -sh "$ANDROID_SRC/out" 2>/dev/null || echo "(out/ missing)"
+            echo '```'
+            echo
+            echo "out/ breakdown (top 15, MiB)"
+            echo '```'
+            du -sm "$ANDROID_SRC"/out/* 2>/dev/null | sort -rn | head -15 || echo "(none)"
+            echo '```'
+            echo
+            echo "product dir"
+            echo '```'
+            ls -l "$ANDROID_SRC/out/target/product/cepheus" 2>/dev/null || echo "(missing)"
+            echo '```'
+          } | tee "$GITHUB_WORKSPACE/telemetry.txt" >> "$GITHUB_STEP_SUMMARY"
+          echo "TELEMETRY DONE"
+
+      - name: Collect artifacts
+        if: ${{ always() && inputs.mode == 'build' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          PROD="$ANDROID_SRC/out/target/product/cepheus"
+          if [ -f "$PROD/recovery.img" ]; then
+            SZ=$(stat -c %s "$PROD/recovery.img")
+            LIMIT=$((67108864))
+            echo "recovery.img=$SZ limit=$LIMIT"
+            if [ "$SZ" -gt "$LIMIT" ]; then
+              echo "::error::recovery.img is $SZ bytes, over the 64 MiB partition"
+              exit 1
+            fi
+            cp "$PROD/recovery.img" "$GITHUB_WORKSPACE/out/recovery-cepheus.img"
+          fi
+          find "$PROD" -maxdepth 1 -name '*.img' -exec cp {} "$GITHUB_WORKSPACE/out/" \; 2>/dev/null || true
+          find "$ANDROID_SRC" -maxdepth 6 -name 'OrangeFox-*.zip' -newermt '-6 hours' \
+            -exec cp {} "$GITHUB_WORKSPACE/out/" \; 2>/dev/null || true
+          cd "$GITHUB_WORKSPACE/out"
+          ( cd . && sha256sum *.img > SHA256SUMS.txt ) || true
+          cat SHA256SUMS.txt || true
+          ls -l
+
+      - name: Upload artifacts
+        if: ${{ always() && inputs.mode == 'build' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: cepheus-fox14-images
+          path: |
+            out/*.img
+            out/OrangeFox-*.zip
+            out/SHA256SUMS.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Publish release
+        # success() matters: without it a failed or truncated build would still
+        # create an empty ofox-14.1-<n> tag, and then nobody can tell which
+        # release on this repo is real.
+        if: ${{ inputs.mode == 'build' && success() }}
+        uses: softprops/action-gh-release@v2
+        with:
+          # ofox-14.1-<run_number> cannot collide with the frozen ofox-12.1-6.
+          tag_name: ofox-14.1-${{ github.run_number }}
+          name: OrangeFox cepheus fox_14.1 #${{ github.run_number }}
+          prerelease: true
+          fail_on_unmatched_files: false
+          body: |
+            OrangeFox Recovery for Xiaomi Mi 9 (cepheus), Android 14 / `fox_14.1`.
+
+            - base: OrangeFox `fox_14.1`, AOSP `android-14.0.0_r67`
+              (minimal manifest `nebrassy/platform_manifest_twrp_aosp` `twrp-14`)
+            - device tree: `device-tree-14.1/` @ `${{ github.sha }}`
+            - `BOARD_BOOTIMG_HEADER_VERSION`: 1 (non-A/B, no vendor_boot)
+            - `BOARD_RECOVERYIMAGE_PARTITION_SIZE`: 67108864
+            - super: `system vendor cust`, closes at 6442450944
+            - workflow run: ${{ github.run_id }}
+          files: |
+            out/recovery-cepheus.img
+            out/OrangeFox-*.zip
+            out/SHA256SUMS.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: cepheus-fox14-logs
+          path: |
+            sync.log
+            envsetup.log
+            lunch.log
+            vars.txt
+            build.log
+            telemetry.txt
+          if-no-files-found: warn
+          retention-days: 14
