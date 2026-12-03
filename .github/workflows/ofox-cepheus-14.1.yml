@@ -304,8 +304,11 @@ jobs:
           check_landed "system/core/fs_mgr/liblp/builder.cpp" 'GrowBlockDevicesToLiveSize' "system/liblp"
 
           # ---- the tree must really be A14, not something else ---------------
+          # external/libvterm is NOT checked here: it is an A16-only dependency
+          # (fox_16.0/orangefox.mk requires it; the string appears 0 times in
+          # fox_14.1/orangefox.mk). Asserting it on this branch is what killed
+          # run 47022662271 after every real check had already passed.
           for p in build/make/core/main.mk bootable/recovery/orangefox.mk \
-                   external/bash external/libvterm \
                    system/tools/mkbootimg; do
             [ -e "$p" ] || { echo "::error::missing $p - not a usable fox_14.1 checkout"; exit 1; }
           done
@@ -400,8 +403,18 @@ jobs:
           done
           grep -q 'TW_EXCLUDE_APEX := true' BoardConfig.mk \
             || { echo "::error::TW_EXCLUDE_APEX is not enabled"; exit 1; }
-          grep -q 'OF_ENABLE_LPTOOLS := 1' fox_cepheus.mk \
-            || { echo "::error::OF_ENABLE_LPTOOLS is not enabled"; exit 1; }
+          # B2 switches: without these, fox_14.1/orangefox.mk hard-errors because
+          # external/nano, external/libncurses and external/bash do not exist in
+          # the twrp-minimal manifest (see the BoardConfig.mk comment).
+          grep -q '^FOX_EXCLUDE_NANO_EDITOR := 1' BoardConfig.mk \
+            || { echo "::error::FOX_EXCLUDE_NANO_EDITOR is not set (nano/libncurses would be required)"; exit 1; }
+          grep -q '^FOX_BUILD_BASH := 0' BoardConfig.mk \
+            || { echo "::error::FOX_BUILD_BASH is not 0 (bash would be required)"; exit 1; }
+          # lptools is intentionally off: external/lptools is absent here too.
+          if grep -qE '^[[:space:]]*OF_ENABLE_LPTOOLS[[:space:]]*:=[[:space:]]*1' fox_cepheus.mk; then
+            echo "::error::OF_ENABLE_LPTOOLS is on but external/lptools does not exist in this manifest"
+            exit 1
+          fi
           for v in TW_INCLUDE_NTFS_3G TW_INCLUDE_PYTHON TW_INCLUDE_REPACKTOOLS; do
             if grep -qE "^[[:space:]]*$v[[:space:]]*:=" BoardConfig.mk; then
               echo "::error::$v is still enabled - it must stay off for the 64 MiB budget"

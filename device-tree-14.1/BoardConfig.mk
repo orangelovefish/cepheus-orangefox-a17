@@ -146,6 +146,22 @@ FOX_VANILLA_BUILD := 1
 OF_DISABLE_MIUI_SPECIFIC_FEATURES := 1
 OF_DISABLE_OTA_MENU := 1
 
+# ---- B2: drop nano/libncurses and bash, protect the 64 MiB budget ----
+# Verified against fox_14.1/orangefox.mk, not assumed:
+#   line 416: ifeq ($(FOX_EXCLUDE_NANO_EDITOR),1) -> TW_EXCLUDE_NANO := true
+#   line 424: ifneq ($(TW_EXCLUDE_NANO), true)    -> requires external/nano
+#                                                     AND external/libncurses
+#   line 438: ifeq ($(FOX_BUILD_BASH),1)          -> requires external/bash
+# FOX_BUILD_BASH has NO default anywhere in that file (the only assignment is
+# `FOX_BUILD_BASH := 0` inside the FOX_DYNAMIC_SAMSUNG_FIX branch), so it is the
+# empty string by default and the bash check never fires. Setting it to 0
+# explicitly only documents the intent and guards against a later default.
+# Neither external/nano, external/libncurses nor external/bash exists in the
+# twrp-minimal manifest, and orangefox_sync.sh does not clone them, so skipping
+# them is mandatory on this branch - not merely a size optimisation.
+FOX_EXCLUDE_NANO_EDITOR := 1
+FOX_BUILD_BASH := 0
+
 # crypto / decryption: cepheus ships HIDL keymaster@4.0 + gatekeeper@1.0 in
 # prebuilt/, so pin the version used by prepdecrypt.sh instead of relying on
 # runtime auto-detection - a wrong pick silently breaks /data decryption.

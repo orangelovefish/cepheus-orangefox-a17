@@ -31,7 +31,13 @@ OF_CLOCK_POS := 1
 
 # Others settings
 OF_QUICK_BACKUP_LIST := /boot;/data;
-OF_ENABLE_LPTOOLS := 1
+# OF_ENABLE_LPTOOLS is deliberately NOT set on the fox_14.1 port.
+# fox_14.1/orangefox.mk:497-506 hard-errors with "lptools sources not present"
+# when it is 1 and external/lptools is missing, and the twrp-minimal manifest
+# (nebrassy/platform_manifest_twrp_aosp twrp-14) neither lists external/lptools
+# nor does orangefox_sync.sh clone it - on fox_16.0 it came from fox.xml. The
+# setting itself is optional by upstream comment ("lptools; disable by
+# default"), and this port exists to get a working image first.
 OF_NO_SPLASH_CHANGE := 1
 OF_NO_TREBLE_COMPATIBILITY_CHECK := 1
 OF_NO_ADDITIONAL_MIUI_PROPS_CHECK := 1
