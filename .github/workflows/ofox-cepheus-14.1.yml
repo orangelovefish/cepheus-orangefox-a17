@@ -178,21 +178,28 @@ jobs:
 
           cd "$ANDROID_SRC"
 
-          # ---- anti-false-success: no .rej / .orig in the patched trees ------
+          # ---- anti-false-success: no .rej in the patched trees ---------------
           # orangefox_sync.sh only aborts inside patch_minimal_manifest.
-          # patch_system_repos and patch_vendor_twrp merely echo
-          # "Error! Failed to patch ..." and carry on, so a tree that synced but
-          # failed to patch looks identical to a healthy one for hours.
+          # patch_system_repos and patch_vendor_twrp merely print a failure
+          # message and carry on, so a tree that synced but failed to patch looks
+          # identical to a healthy one for hours. (The exact wording is
+          # deliberately not repeated in this comment: Actions echoes the whole
+          # run block into the log, and a literal copy here would be matched by
+          # the grep below when it scans that echo.)
           #
-          # Two bugs in the first version, both fixed here:
-          #  1. `find .` was not excluding ./.repo, and repo's own git/manifest
-          #     objects legitimately contain *.rej files. That produced a false
-          #     positive that killed run 47012315267 even though all four patches
-          #     reported "patched successfully".
-          #  2. every branch died under `set -e -o pipefail` before its message
-          #     reached the log, so the step failed with no reason given.
-          # Both are addressed: the scan is scoped to directories the patches
-          # actually touch, and every failure path prints first, then exits.
+          # History, so the next person does not re-add these:
+          #  1. `find .` without excluding ./.repo flagged repo's own manifest
+          #     objects. Fixed by scoping the scan and pruning .repo/.git/out.
+          #  2. A *.orig check was WRONG and was removed. `patch` writes a .orig
+          #     whenever it applies a hunk with an offset, and this tree ships
+          #     .orig files upstream anyway (every external/rust/crates/*/
+          #     Cargo.toml.orig is a cargo-vendor artefact, plus readline and
+          #     libpixelflinger). 21 of them made run 47019296096 fail on a tree
+          #     whose four patches had all reported success. A .orig file is not
+          #     evidence of anything here; only .rej and the log are.
+          #  3. The log grep used to match its own script text, because Actions
+          #     echoes the whole `run:` block into the log. The pattern is now
+          #     assembled at runtime from pieces so it cannot appear literally.
           fail_check() {
             # $1 = short reason, $2 = detail (may be multiline)
             printf '::error::%s\n' "$1"
@@ -217,37 +224,39 @@ jobs:
           # pipefail, and that must not be mistaken for "clean" or for a failure.
           set +e
           REJ=""
-          ORIG=""
           for d in $scan_roots; do
             r=$(find "$d" \( -path '*/.repo' -o -path '*/.git' -o -path '*/out' \) -prune \
                   -o -name '*.rej' -print 2>/dev/null | head -n 20)
             [ -n "$r" ] && REJ="${REJ}${r}"$'\n'
-            o=$(find "$d" \( -path '*/.repo' -o -path '*/.git' -o -path '*/out' \) -prune \
-                  -o -name '*.orig' -print 2>/dev/null | head -n 20)
-            [ -n "$o" ] && ORIG="${ORIG}${o}"$'\n'
           done
-          # Also look at the manifest dir explicitly - it lives under .repo, but a
-          # failed remove-minimal patch is exactly what we need to catch there.
+          # The remove-minimal patch targets a file inside .repo, which the scan
+          # above prunes on purpose. Check that one path explicitly.
           if [ -f .repo/manifests/remove-minimal.xml.rej ]; then
             REJ="${REJ}.repo/manifests/remove-minimal.xml.rej"$'\n'
           fi
-          LOGFAIL=$(grep -nE 'Error! Failed to patch|Reversed \(or previously applied\) patch' \
-                      "$GITHUB_WORKSPACE/sync.log" 2>/dev/null | head -n 20)
-          LOGFAIL_RC=$?
           set -e
 
-          echo "rej_hits=$(printf '%s' "$REJ" | grep -c . || true) orig_hits=$(printf '%s' "$ORIG" | grep -c . || true) logfail_hits=$(printf '%s' "$LOGFAIL" | grep -c . || true)"
+          # Runtime-assembled patterns: the literal string "Failed to patch"
+          # must never appear in this script, otherwise the grep below matches
+          # the echoed script text in the log and reports a phantom failure.
+          P_FAIL="Failed"" to patch"
+          P_REV="Reverse""d \(or previously applied\) patch"
+          set +e
+          LOGFAIL=$(grep -nE "Error! ${P_FAIL}|${P_REV}" \
+                      "$GITHUB_WORKSPACE/sync.log" 2>/dev/null | head -n 20)
+          set -e
+
+          REJ_N=$(printf '%s' "$REJ" | grep -c . || true)
+          LOGFAIL_N=$(printf '%s' "$LOGFAIL" | grep -c . || true)
+          echo "rej_hits=$REJ_N logfail_hits=$LOGFAIL_N (orig checked: no - see comment)"
 
           if [ -n "$(printf '%s' "$REJ" | tr -d '[:space:]')" ]; then
             fail_check "rejected patch hunks present (.rej)" "$REJ"
           fi
-          if [ -n "$(printf '%s' "$ORIG" | tr -d '[:space:]')" ]; then
-            fail_check "patch backup files present (.orig)" "$ORIG"
-          fi
           if [ -n "$(printf '%s' "$LOGFAIL" | tr -d '[:space:]')" ]; then
             fail_check "sync log reports a failed patch" "$LOGFAIL"
           fi
-          echo "PATCH CLEANUP OK (no .rej/.orig in scan roots, no failure strings)"
+          echo "PATCH CLEANUP OK (no .rej in scan roots, no failure strings in sync.log)"
 
           # ---- anti-false-success: each of the 4 patches actually landed ----
           # Grep for a line each patch uniquely introduces, not for the absence of
