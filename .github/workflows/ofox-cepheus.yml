@@ -85,7 +85,7 @@ jobs:
           sudo apt-get install -y -qq bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
             git gnupg gperf imagemagick libelf-dev liblz4-tool libsdl1.2-dev libssl-dev libxml2 libxml2-utils \
             lzop pngcrush rsync schedtool squashfs-tools xsltproc zip zlib1g-dev python3 python-is-python3 \
-            openjdk-11-jdk unzip jq patch
+            openjdk-11-jdk unzip jq patch cpio
           mkdir -p "$HOME/bin"
           curl -s --connect-timeout 15 --max-time 60 https://storage.googleapis.com/git-repo-downloads/repo > "$HOME/bin/repo"
           chmod a+x "$HOME/bin/repo"
@@ -120,6 +120,80 @@ jobs:
           test -f prebuilt/dtbo.img
           test -f recovery/root/system/etc/recovery.fstab
           ls -l prebuilt/Image.gz-dtb prebuilt/dtbo.img
+
+      - name: Apply cepheus A17 overlay (header v2 / cmdline / erofs / flags / TEE)
+        shell: bash
+        run: |
+          set -euo pipefail
+          OV="$GITHUB_WORKSPACE/device-tree-12.1"
+          DT="$ANDROID_SRC/device/xiaomi/cepheus"
+          test -d "$OV" || { echo "::error::device-tree-12.1/ overlay missing from checkout"; exit 1; }
+          # Copy only the files this port changes; everything else stays upstream (JoK3rLeE).
+          while IFS= read -r rel; do
+            mkdir -p "$DT/$(dirname "$rel")"
+            cp -f "$OV/$rel" "$DT/$rel"
+            printf 'overlay: %-70s %s B\n' "$rel" "$(stat -c %s "$OV/$rel")"
+          done < <(cd "$OV" && find . -type f | sed 's|^\./||' | sort)
+          # executables must stay executable after the copy
+          chmod 0755 "$DT/recovery/root/system/bin/qseecomd"
+
+          # HARD POSTCONDITIONS: prove every edit actually landed.
+          grep -q 'androidboot.super_partition=system' "$DT/BoardConfig.mk" \
+            || { echo "::error::super_partition missing from BOARD_KERNEL_CMDLINE"; exit 1; }
+          grep -q 'androidboot.dynamic_partitions=true' "$DT/BoardConfig.mk" \
+            || { echo "::error::dynamic_partitions missing from BOARD_KERNEL_CMDLINE"; exit 1; }
+          # Scope to the cmdline assignments only: the explanatory comment above mentions
+          # the word, and a whole-file grep would trip on it.
+          if grep -E '^[[:space:]]*BOARD_KERNEL_CMDLINE' "$DT/BoardConfig.mk" | grep -q 'skip_initramfs'; then
+            echo "::error::skip_initramfs must never appear in the recovery cmdline"; exit 1
+          fi
+          grep -qx 'BOARD_BOOTIMG_HEADER_VERSION := 2' "$DT/BoardConfig.mk" \
+            || { echo "::error::header version is not 2"; exit 1; }
+          grep -q -- '--dtb $(DEVICE_PATH)/prebuilt/dtb' "$DT/BoardConfig.mk" \
+            || { echo "::error::--dtb not wired into BOARD_MKBOOTIMG_ARGS"; exit 1; }
+          grep -qx 'BOARD_SUPER_PARTITION_BLOCK_DEVICES := system vendor cust' "$DT/BoardConfig.mk" \
+            || { echo "::error::super block devices not system+vendor+cust"; exit 1; }
+          grep -q 'OF_FIX_DECRYPTION_ON_DATA_MEDIA := 1' "$DT/fox_cepheus.mk" \
+            || { echo "::error::OF_FIX_DECRYPTION_ON_DATA_MEDIA missing"; exit 1; }
+          for p in system system_ext product; do
+            grep -qE "^${p}[[:space:]]+/${p}[[:space:]]+erofs" "$DT/recovery/root/system/etc/recovery.fstab" \
+              || { echo "::error::erofs fallback row missing for $p"; exit 1; }
+          done
+          grep -qE '^/recovery[[:space:]]+emmc' "$DT/recovery/root/system/etc/twrp.flags" \
+            || { echo "::error::/recovery row missing from twrp.flags"; exit 1; }
+          if grep -q '^/system_root' "$DT/recovery/root/system/etc/twrp.flags"; then
+            echo "::error::bogus /system_root row still present"; exit 1
+          fi
+          echo "OVERLAY OK"
+
+      - name: Stage r25 kernel + stock dtb/dtbo
+        shell: bash
+        run: |
+          set -euo pipefail
+          DT="$ANDROID_SRC/device/xiaomi/cepheus"
+          K="$GITHUB_WORKSPACE/kernel/Image.gz"
+          mkdir -p "$GITHUB_WORKSPACE/kernel"
+          # Pinned to the exact asset that is byte-identical to the kernel inside the
+          # device's live boot.img (verified 2026-12-13: sha256 3b057071..., raw Image
+          # 52814336 B, banner "#1 SMP PREEMPT Sat Dec 12 12:04:54 UTC 2026").
+          URL="https://github.com/orangelovefish/cepheus-bakasu-kernel/releases/download/a17-bakasu-r25/Image.gz"
+          curl -fL --retry 3 --retry-delay 2 --max-time 600 -o "$K" "$URL"
+          SZ=$(stat -c %s "$K"); SHA=$(sha256sum "$K" | cut -d' ' -f1)
+          echo "r25 kernel: size=$SZ sha256=$SHA"
+          [ "$SZ" = "20574893" ] || { echo "::error::r25 Image.gz size=$SZ, expected 20574893"; exit 1; }
+          [ "$SHA" = "3b05707129d9596fb57dd9c69bf36684ca57fadc0be6e98cf4a0d4b8f7a47697" ] \
+            || { echo "::error::r25 Image.gz sha256 mismatch"; exit 1; }
+          cp -f "$K" "$DT/prebuilt/Image.gz"
+
+          DTB="$DT/prebuilt/dtb"
+          [ "$(stat -c %s "$DTB")" = "1786304" ] || { echo "::error::dtb size != 1786304"; exit 1; }
+          [ "$(head -c 4 "$DTB" | od -An -tx1 | tr -d ' \n')" = "d00dfeed" ] \
+            || { echo "::error::dtb magic is not d00dfeed"; exit 1; }
+          DTBO="$DT/prebuilt/dtbo.img"
+          [ "$(head -c 4 "$DTBO" | od -An -tx1 | tr -d ' \n')" = "d7b7ab1e" ] \
+            || { echo "::error::dtbo magic is not d7b7ab1e"; exit 1; }
+          [ "$(stat -c %s "$DTBO")" = "3802431" ] || { echo "::error::dtbo size != 3802431 (total_size)"; exit 1; }
+          echo "kernel+dtb+dtbo staged"
 
       - name: Neutralise FOX_ENABLE_KERNELSU_NEXT_SUPPORT (non-VAB device)
         shell: bash
@@ -176,17 +250,25 @@ jobs:
           echo "== before =="
           grep -n 'BOARD_SUPER_PARTITION' "$BC" || true
 
-          # HARD PRECONDITION: the exact line the sed below targets must exist,
-          # otherwise sed silently does nothing and the patch is a no-op.
-          grep -qx 'BOARD_SUPER_PARTITION_BLOCK_DEVICES := system vendor' "$BC" \
-            || { echo "::error::precondition failed: '$BC' has no exact line 'BOARD_SUPER_PARTITION_BLOCK_DEVICES := system vendor' -- refusing to continue with a no-op patch"; exit 1; }
-          # The two device sizes must already be present; we only add cust, never rewrite them.
-          grep -q '^BOARD_SUPER_PARTITION_SYSTEM_DEVICE_SIZE :=' "$BC" \
-            || { echo "::error::precondition failed: BOARD_SUPER_PARTITION_SYSTEM_DEVICE_SIZE missing"; exit 1; }
-          grep -q '^BOARD_SUPER_PARTITION_VENDOR_DEVICE_SIZE :=' "$BC" \
-            || { echo "::error::precondition failed: BOARD_SUPER_PARTITION_VENDOR_DEVICE_SIZE missing"; exit 1; }
+          # IDEMPOTENT: device-tree-12.1/BoardConfig.mk already ships system+vendor+cust,
+          # so with the overlay applied this step must be a no-op instead of a hard failure.
+          if grep -qx 'BOARD_SUPER_PARTITION_BLOCK_DEVICES := system vendor cust' "$BC"; then
+            echo "cust already present (A17 overlay applied) - skipping sed"
+            grep -q '^BOARD_SUPER_PARTITION_CUST_DEVICE_SIZE := 1073741824' "$BC" \
+              || { echo "::error::overlay left cust in BLOCK_DEVICES but no CUST_DEVICE_SIZE"; exit 1; }
+          else
+            # HARD PRECONDITION: the exact line the sed below targets must exist,
+            # otherwise sed silently does nothing and the patch is a no-op.
+            grep -qx 'BOARD_SUPER_PARTITION_BLOCK_DEVICES := system vendor' "$BC" \
+              || { echo "::error::precondition failed: '$BC' has no exact line 'BOARD_SUPER_PARTITION_BLOCK_DEVICES := system vendor' -- refusing to continue with a no-op patch"; exit 1; }
+            # The two device sizes must already be present; we only add cust, never rewrite them.
+            grep -q '^BOARD_SUPER_PARTITION_SYSTEM_DEVICE_SIZE :=' "$BC" \
+              || { echo "::error::precondition failed: BOARD_SUPER_PARTITION_SYSTEM_DEVICE_SIZE missing"; exit 1; }
+            grep -q '^BOARD_SUPER_PARTITION_VENDOR_DEVICE_SIZE :=' "$BC" \
+              || { echo "::error::precondition failed: BOARD_SUPER_PARTITION_VENDOR_DEVICE_SIZE missing"; exit 1; }
 
-          sed -i 's/^BOARD_SUPER_PARTITION_BLOCK_DEVICES := system vendor$/BOARD_SUPER_PARTITION_BLOCK_DEVICES := system vendor cust\nBOARD_SUPER_PARTITION_CUST_DEVICE_SIZE := 1073741824/' "$BC"
+            sed -i 's/^BOARD_SUPER_PARTITION_BLOCK_DEVICES := system vendor$/BOARD_SUPER_PARTITION_BLOCK_DEVICES := system vendor cust\nBOARD_SUPER_PARTITION_CUST_DEVICE_SIZE := 1073741824/' "$BC"
+          fi
 
           # HARD POSTCONDITION: verify both writes actually landed.
           grep -qx 'BOARD_SUPER_PARTITION_BLOCK_DEVICES := system vendor cust' "$BC" \
@@ -293,6 +375,92 @@ jobs:
           SIZE=$(stat -c %s "$IMG")
           echo "recovery.img size=$SIZE (limit 67108864)"
           [ "$SIZE" -le 67108864 ] || { echo "::error::recovery.img exceeds 64 MiB"; exit 1; }
+
+          # ---------- HARD ASSERTION 1/4: image size ----------
+          echo "ASSERT[1/4] image size $SIZE <= 67108864"; test "$SIZE" -le 67108864
+
+          # Self-contained boot-image parser: do not depend on unpack_bootimg.py being present
+          # in this minimal manifest (system/tools/mkbootimg may be absent). Layout per
+          # AOSP bootimg.h; offsets are fixed for header v0-v2.
+          cat > "$GITHUB_WORKSPACE/assert_boot.py" <<'PYEOF'
+          import struct, sys, gzip, os
+          img = sys.argv[1]
+          d = open(img, 'rb').read()
+          magic = d[:8]
+          assert magic == b'ANDROID!', 'bad magic %r' % magic
+          ksz, kaddr, rsz, raddr, ssz, saddr, tags, page, hver, osver = \
+              struct.unpack('<10I', d[8:48])
+          cmdline = d[64:576].split(b'\x00')[0].decode('utf-8', 'replace')
+          name = d[48:64].split(b'\x00')[0].decode('utf-8', 'replace')
+          rdtbo_sz, rdtbo_off, hdr_sz, dtb_sz, dtb_addr = struct.unpack('<IQIIQ', d[1632:1660])
+          print('magic=ANDROID! name=%r' % name)
+          print('header_version=%d page_size=%d os_version=0x%08x' % (hver, page, osver))
+          print('kernel_size=%d ramdisk_size=%d second_size=%d' % (ksz, rsz, ssz))
+          print('dtb_size=%d dtb_addr=0x%x recovery_dtbo_size=%d' % (dtb_sz, dtb_addr, rdtbo_sz))
+          print('cmdline=%s' % cmdline)
+          assert hver == 2, 'header_version is %d, expected 2' % hver
+          assert dtb_sz > 0, 'dtb section is empty (SM8150 ABL would get no DT)'
+          assert rdtbo_sz > 0, 'recovery_dtbo section is empty'
+          assert 'androidboot.super_partition=system' in cmdline, \
+              'cmdline lacks androidboot.super_partition=system'
+          assert 'skip_initramfs' not in cmdline, 'cmdline contains skip_initramfs'
+          assert 'androidboot.dynamic_partitions=true' in cmdline, \
+              'cmdline lacks androidboot.dynamic_partitions=true'
+          # payload must fit the partition
+          pad = lambda x: (x + page - 1) // page * page
+          if hver >= 2:
+              end = page + pad(ksz) + pad(rsz) + pad(ssz) + pad(dtb_sz) + pad(rdtbo_sz)
+          else:
+              end = page + pad(ksz) + pad(rsz) + pad(ssz)
+          print('payload_end=%d (%.2f MiB), limit 67108864' % (end, end / 1048576.0))
+          assert end <= 67108864, 'payload end %d exceeds the 64 MiB partition' % end
+          # materialise kernel + ramdisk for the remaining assertions
+          out = os.path.dirname(img) or '.'
+          koff = page
+          roff = page + pad(ksz)
+          open(os.path.join(out, 'a_kernel'), 'wb').write(d[koff:koff + ksz])
+          open(os.path.join(out, 'a_ramdisk'), 'wb').write(d[roff:roff + rsz])
+          print('ASSERT_BOOT OK')
+          PYEOF
+          sed -i 's/^          //' "$GITHUB_WORKSPACE/assert_boot.py"
+          python3 "$GITHUB_WORKSPACE/assert_boot.py" "$IMG"
+          # ---------- HARD ASSERTION 2/4: cmdline + header ----------
+          echo "ASSERT[2/4] cmdline ok (super_partition + dynamic_partitions, no skip_initramfs)"
+
+          # ---------- HARD ASSERTION 3/4: ramdisk contents ----------
+          TMP="$GITHUB_WORKSPACE/unpacked"
+          rm -rf "$TMP"; mkdir -p "$TMP"
+          cp -f "$OUT/a_kernel" "$OUT/a_ramdisk" "$TMP"/ 2>/dev/null || true
+          cp -f "$(dirname "$IMG")/a_kernel" "$(dirname "$IMG")/a_ramdisk" "$TMP"/ 2>/dev/null || true
+          RD="$TMP/root"; mkdir -p "$RD"
+          M2=$(head -c 2 "$TMP/a_ramdisk" | od -An -tx1 | tr -d ' \n')
+          if [ "$M2" = "1f8b" ]; then
+            gzip -dc "$TMP/a_ramdisk" > "$TMP/ramdisk.cpio"
+          else
+            cp "$TMP/a_ramdisk" "$TMP/ramdisk.cpio"
+          fi
+          # GNU cpio reports "premature end of archive" when the stream is not padded to a
+          # 512-byte block; that is harmless, so tolerate the exit code and verify by content.
+          ( cd "$RD" && cpio -idm --quiet --no-absolute-filenames < "$TMP/ramdisk.cpio" ) || true
+          test -d "$RD/system" || { echo "::error::ramdisk extraction produced nothing"; exit 1; }
+          grep -qE '^/recovery[[:space:]]+emmc.*flashimg=1' "$RD/system/etc/twrp.flags" \
+            || { echo "::error::ASSERT[3/4] ramdisk twrp.flags lacks /recovery with flashimg=1"; ls -l "$RD/system/etc/twrp.flags"; cat "$RD/system/etc/twrp.flags"; exit 1; }
+          for p in system system_ext product; do
+            grep -qE "^${p}[[:space:]]+/${p}[[:space:]]+erofs" "$RD/system/etc/recovery.fstab" \
+              || { echo "::error::ASSERT[3/4] ramdisk fstab lacks erofs row for $p"; cat "$RD/system/etc/recovery.fstab"; exit 1; }
+          done
+          test -x "$RD/system/bin/qseecomd" \
+            || { echo "::error::ASSERT[3/4] ramdisk lacks executable system/bin/qseecomd"; ls -l "$RD/system/bin" || true; exit 1; }
+          test -f "$RD/vendor/lib64/libQSEEComAPI.so" \
+            || { echo "::error::ASSERT[3/4] ramdisk lacks vendor/lib64/libQSEEComAPI.so"; ls -l "$RD/vendor/lib64" || true; exit 1; }
+          echo "ASSERT[3/4] ramdisk ok (/recovery flashimg, 3 erofs rows, qseecomd, libQSEEComAPI)"
+
+          # ---------- HARD ASSERTION 4/4: kernel identity ----------
+          gzip -dc "$TMP/a_kernel" 2>/dev/null | strings -a | grep -m1 'Linux version 4.14.357-openela' \
+            || { echo "::error::ASSERT[4/4] kernel banner is not 4.14.357-openela"; exit 1; }
+          gzip -dc "$TMP/a_kernel" 2>/dev/null | strings -a | grep -m1 'Sat Dec 12 12:04:54 UTC 2026' \
+            || echo "::warning::kernel build stamp differs from r25 (banner is still openela)"
+          echo "ASSERT[4/4] kernel ok (4.14.357-openela)"
           ZIP=$(find "$ANDROID_SRC" -maxdepth 6 -name 'OrangeFox-*.zip' -newermt '-6 hours' | head -1 || true)
           [ -n "$ZIP" ] || { echo "::error::OrangeFox-*.zip not produced"; exit 1; }
           mkdir -p "$GITHUB_WORKSPACE/artifacts"
